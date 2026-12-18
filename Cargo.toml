@@ -1,0 +1,24 @@
+[package]
+name = "jamewi"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Just Another Media Widget — Dynamic Island for Linux Wayland"
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+futures-channel = "0.3"
+gtk = { version = "0.18.2", features = ["v3_24"] }
+gtk-layer-shell = { version = "0.8.2", features = ["v0_6"] }
+libc = "0.2"
+pangocairo = "0.18"
+reko-lib = { git = "https://github.com/RekoSK/ReLib", rev = "013d27c603480bdeb32777799187f6114cf909fa", features = ["island-peer", "snake-progress"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = { package = "yaml_serde", version = "0.10" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

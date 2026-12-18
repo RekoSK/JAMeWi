@@ -1,0 +1,57 @@
+# Maintainer: Andrej (Reko)
+pkgname=jamewi
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Just Another Media Widget — Dynamic Island for Linux Wayland"
+arch=('x86_64' 'aarch64')
+url="https://rekosk.dev"
+license=('GPL-3.0-only')
+depends=(
+  'gtk3'
+  'gtk-layer-shell'
+  'wayland'
+  'curl'
+  'ffmpeg'
+  'yt-dlp'
+  'yt-dlp-ejs'
+  'deno'
+)
+makedepends=('cargo' 'pkgconf')
+optdepends=('mpv: built-in mpv IPC and active subtitle track integration')
+options=('!debug')
+
+build() {
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked --manifest-path "$startdir/../Cargo.toml"
+}
+
+check() {
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --locked --manifest-path "$startdir/../Cargo.toml"
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/jamewi" "$pkgdir/usr/bin/jamewi"
+
+  local project="$startdir/.."
+  local licenses="$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 "$project/LICENSE" "$licenses/LICENSE"
+  install -Dm644 "$project/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -dm755 "$licenses/LICENSES"
+  install -m644 "$project"/LICENSES/* "$licenses/LICENSES/"
+
+  # Use notices from the compiler that produced this binary.
+  local sysroot std_notices
+  sysroot=$(rustc --print sysroot)
+  std_notices="$sysroot/share/doc/rust/COPYRIGHT-library.html"
+  if [[ ! -f "$std_notices" && "$sysroot" == /usr ]]; then
+    std_notices=/usr/share/licenses/rust/COPYRIGHT-library.html.rustc
+  fi
+  if [[ -f "$std_notices" ]]; then
+    install -m644 "$std_notices" "$licenses/LICENSES/Rust-standard-library.html"
+    rustc -V > "$licenses/LICENSES/Rust-version.txt"
+  elif [[ "$(rustc -V)" != "$(< "$project/LICENSES/Rust-version.txt")" ]]; then
+    error "Install the standard library copyright notices for the active Rust toolchain."
+    return 1
+  fi
+}
