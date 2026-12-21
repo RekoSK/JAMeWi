@@ -4,3 +4,4 @@
 /packaging/*.pkg.tar.*
 /dist/
 /fix.md
+/AGENTS.md
