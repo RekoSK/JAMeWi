@@ -20,14 +20,15 @@ use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use reko_lib::appearance::{lerp_rgb, AppearanceConfig, Palette, Rgb};
 use reko_lib::island_peer::{IslandSlotState, PeerSlot};
+use reko_lib::lens::{self, Glass};
 use reko_lib::snake_progress::{SnakeBar, SnakeWave};
 use reko_lib::wayland_blur::{Blur, RegionScratch};
 
 use crate::captions::{Cue, Timeline};
 use crate::motion::{
-    color, lerp, rounded_rect, smoothstep, ControlId, CounterRoll, Face, IconPose, Material,
+    color, lerp, press_scale, rounded_rect, shell_rim, smoothstep, ControlId, CounterRoll, Face, IconPose, Material,
     Motion, TargetLayout, EXPANDED_HEIGHT, EXPANDED_ICON_PAD, EXPANDED_ICON_SIZE,
-    EXPANDED_LYRICS_HEIGHT, ISLAND_GAP, PILL_ICON_PAD, PILL_ICON_SIZE, SURFACE_TOP,
+    EXPANDED_LYRICS_HEIGHT, ISLAND_GAP, PILL_ICON_PAD, PILL_ICON_SIZE, SHADOW_STEPS, SURFACE_TOP,
 };
 use crate::mpris::{format_song_timer, MediaCommand, MediaDesk, NowPlaying, Stage, TrackIcon};
 
@@ -858,24 +859,31 @@ impl Island {
         });
     }
 
+    /// Widget pixels the island can touch.
     fn shell_widget_rect(
-        pose: &crate::motion::ShellPose,
+        motion: &Motion<MediaCardView>,
         alloc_w: i32,
         alloc_h: i32,
         scale: f64,
     ) -> Option<(i32, i32, i32, i32)> {
+        let pose = motion.pose();
         if pose.open <= 0.002 || scale <= 0.0 || alloc_w <= 1 || alloc_h <= 1 {
             return None;
         }
-        let cx = (f64::from(alloc_w) / scale) * 0.5 + pose.x_offset;
-        let x0 = ((cx - pose.width * 0.5 - 20.0) * scale).floor().max(0.0) as i32;
-        let y0 = ((pose.top_y - 20.0) * scale).floor().max(0.0) as i32;
-        let x1 = ((cx + pose.width * 0.5 + 20.0) * scale)
-            .ceil()
-            .min(f64::from(alloc_w)) as i32;
-        let y1 = ((pose.top_y + pose.height + 24.0) * scale)
-            .ceil()
-            .min(f64::from(alloc_h)) as i32;
+        let center_x = (f64::from(alloc_w) / scale) * 0.5;
+        let (x, y, w, h) = if motion.lift() > 0.0 {
+            motion.lens_shape(center_x).bounds()
+        } else {
+            (
+                center_x + pose.x_offset - pose.width * 0.5 - 20.0,
+                pose.top_y - 20.0,
+                pose.width + 40.0,
+                pose.height + 44.0,
+            )
+        };
+        let low = |v: f64| (v * scale).floor().max(1.0) as i32 - 1;
+        let high = |v: f64, end: i32| ((v * scale).ceil() as i32 + 1).min(end);
+        let (x0, y0, x1, y1) = (low(x), low(y), high(x + w, alloc_w), high(y + h, alloc_h));
         (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
     }
 
@@ -893,8 +901,9 @@ impl Island {
             self.canvas.queue_draw();
             return;
         }
-        let pose = self.motion.borrow().pose();
-        let cur = Self::shell_widget_rect(&pose, alloc_w, alloc_h, self.eff_scale.get());
+        let motion = self.motion.borrow();
+        let cur = Self::shell_widget_rect(&motion, alloc_w, alloc_h, self.eff_scale.get());
+        drop(motion);
         let key = self.canvas.as_ptr() as usize;
         let prev_entry = LAST_DRAWN_RECTS.with(|cell| cell.borrow().get(&key).copied());
         let Some(prev) = prev_entry else {
@@ -1442,7 +1451,7 @@ impl Island {
             island.set_pointer_inside(false);
             island.sync_cursor(false);
             let mut motion = island.motion.borrow_mut();
-            let _ = motion.set_pressed(None);
+            let _ = motion.set_pressed(None, false);
             let _ = motion.set_hovered(false, None, false);
         });
 
@@ -1559,8 +1568,8 @@ impl Island {
                 island.sync_accessible_description(None);
                 let animate = island.flags.get().animate;
                 let mut motion = island.motion.borrow_mut();
-                let _ = motion.set_pressed(None);
-                let moving = motion.set_hovered(false, None, animate);
+                let released = motion.set_pressed(None, animate);
+                let moving = motion.set_hovered(false, None, animate) || released;
                 drop(motion);
                 island.sync_surface_and_redraw(moving);
             }
@@ -1600,7 +1609,7 @@ impl Island {
                             x: pos.0,
                             wave,
                         }));
-                        motion.set_pressed(None);
+                        motion.set_pressed(None, island.flags.get().animate);
                     }
                     drop(motion);
                     island.sync_cursor(true);
@@ -1611,8 +1620,8 @@ impl Island {
                 let animate = island.flags.get().animate;
                 let moving = {
                     let mut motion = island.motion.borrow_mut();
-                    let _ = motion.set_pressed(hit);
-                    motion.set_hovered(inside, hit, animate)
+                    let hovered = motion.set_hovered(inside, hit, animate);
+                    motion.set_pressed(hit, animate) || hovered
                 };
                 island.queue_island_draw();
                 island.sync_surface_and_redraw(moving);
@@ -1672,8 +1681,13 @@ impl Island {
                 }
                 island.pointer_pos.set(Some(pos));
                 let hit = island.hit_control(pos);
-                let was_pressed = island.motion.borrow_mut().take_pressed();
-                island.queue_island_draw();
+                let animate = island.flags.get().animate;
+                let was_pressed = island.motion.borrow_mut().take_pressed(animate);
+                if animate {
+                    island.sync_surface_and_redraw(true);
+                } else {
+                    island.queue_island_draw();
+                }
                 if let Some(ctrl) = was_pressed {
                     if Some(ctrl) == hit {
                         island.activate_control(ctrl, is_touch);
@@ -1757,7 +1771,12 @@ impl Island {
         let scale = self.eff_scale.get();
 
         if let Some(effect) = effect {
-            if let Some((cx, cy, w, h, r)) = flags
+            if flags.blur_enabled && pose.open > 0.02 && motion.lift() > 0.0 {
+                let shape = motion.lens_shape(f64::from(surface_w) / scale * 0.5);
+                effect.update_with_scratch(|scratch| {
+                    shape.region_rows(scale, surface_w, |rect| scratch.push_rect(rect));
+                });
+            } else if let Some((cx, cy, w, h, r)) = flags
                 .blur_enabled
                 .then(|| pose.blur_rect_params(surface_w, scale))
                 .flatten()
@@ -1768,7 +1787,7 @@ impl Island {
             }
         }
         let alloc_h = canvas.allocated_height().max(1);
-        let drawn_rect = Self::shell_widget_rect(&pose, surface_w, alloc_h, scale);
+        let drawn_rect = Self::shell_widget_rect(&motion, surface_w, alloc_h, scale);
         LAST_DRAWN_RECTS.with(|cell| {
             cell.borrow_mut().insert(canvas.as_ptr() as usize, drawn_rect);
         });
@@ -1784,99 +1803,156 @@ impl Island {
             compositor_blur: blur_available,
             high_contrast: flags.high_contrast,
         };
-        let screen_center_x = (f64::from(surface_w) / scale) * 0.5;
-        let center_x = screen_center_x + pose.x_offset;
-        let draw_now = Instant::now();
-
+        let font = self.font_family.borrow();
+        let frame = Frame {
+            motion: &motion,
+            now: Instant::now(),
+            animate: flags.animate,
+            scrub,
+            palette: &palette,
+            material,
+            font: &font,
+        };
         let _ = (|| -> Result<(), cairo::Error> {
             cr.save()?;
             configure_crisp_context(cr);
             cr.scale(scale, scale);
-
-            pose.draw_shell(
-                cr,
-                screen_center_x,
-                &palette,
-                material,
-                motion.hover_blend(),
-            )?;
-
-            let env_alpha = motion.content_envelope_alpha();
-            if env_alpha > 0.004 && !motion.faces.is_empty() {
-                let shell_x = center_x - pose.width * 0.5;
-                let shell_y = pose.top_y;
-                let inner_r = (pose.radius - 1.0).max(0.0);
-
-                cr.save()?;
-                rounded_rect(
-                    cr,
-                    shell_x + 1.0,
-                    shell_y + 1.0,
-                    (pose.width - 2.0).max(1.0),
-                    (pose.height - 2.0).max(1.0),
-                    inner_r,
-                );
-                cr.clip();
-
-                let shell_cy = shell_y + pose.height * 0.5;
-                if (pose.pop_scale - 1.0).abs() > 1e-4 {
-                    cr.translate(center_x, shell_cy);
-                    cr.scale(pose.pop_scale, pose.pop_scale);
-                    cr.translate(-center_x, -shell_cy);
-                }
-
-                let (unscaled_w, unscaled_h) = motion.unscaled_size();
-                let base_top = shell_cy - unscaled_h * 0.5;
-                let font = self.font_family.borrow();
-                let last_idx = motion.faces.len().saturating_sub(1);
-                for (face_idx, face) in motion.faces.iter().enumerate() {
-                    let face_alpha = env_alpha * face.opacity;
-                    if face_alpha <= 0.005 {
-                        continue;
-                    }
-                    let is_primary_face = face_idx == last_idx;
-                    draw_media_face(
-                        cr,
-                        face,
-                        is_primary_face,
-                        center_x,
-                        base_top,
-                        unscaled_w,
-                        unscaled_h,
-                        draw_now,
-                        flags.animate,
-                        if is_primary_face { scrub } else { None },
-                        &motion,
-                        &palette,
-                        material,
-                        &font,
-                        face_alpha,
-                    )?;
-                }
-
-                if let Some(primary) = motion.faces.last() {
-                    draw_persistent_chrome(
-                        cr,
-                        &primary.card,
-                        center_x,
-                        base_top,
-                        unscaled_w,
-                        unscaled_h,
-                        flags.animate,
-                        &motion,
-                        &palette,
-                        material,
-                        &font,
-                        env_alpha,
-                    )?;
-                }
-
-                cr.restore()?;
-            }
-
+            frame.paint(cr, (f64::from(surface_w) / scale) * 0.5)?;
             cr.restore()
         })();
     }
+}
+
+/// What one frame of the island shows, and how it looks.
+struct Frame<'a> {
+    motion: &'a Motion<MediaCardView>,
+    now: Instant,
+    animate: bool,
+    /// Progress and wave while the pointer holds the progress bar.
+    scrub: Option<(f64, SnakeWave)>,
+    palette: &'a Palette,
+    material: Material,
+    font: &'a str,
+}
+
+impl Frame<'_> {
+    /// Paint the shell and everything in it. `cr` works in logical units.
+    fn paint(&self, cr: &Context, screen_center_x: f64) -> Result<(), cairo::Error> {
+        let motion = self.motion;
+        let pose = motion.pose();
+        if motion.lift() == 0.0 {
+            pose.draw_shell(cr, screen_center_x, self.palette, self.material, motion.hover_blend())?;
+            let center_x = screen_center_x + pose.x_offset;
+            cr.save()?;
+            clip_inside(cr, center_x, pose.top_y, pose.width, pose.height, pose.radius);
+            self.paint_content(cr, center_x, pose.top_y, pose.width, pose.height)?;
+            return cr.restore();
+        }
+        let shape = motion.lens_shape(screen_center_x);
+        let (rim, rim_alpha, rim_width) =
+            shell_rim(self.palette, self.material, motion.hover_blend());
+        let glass = Glass {
+            fill: self.palette.ring_fill(),
+            fill_alpha: self.material.panel_opacity(),
+            rim,
+            rim_alpha,
+            rim_width,
+            rim_offset: -0.5,
+            shadow: self.palette.shadow,
+            shadow_steps: SHADOW_STEPS.map(|(at, weight)| (at, 2.8, 0.13 * weight)),
+            lift: motion.lift(),
+            opacity: smoothstep(0.0, 0.34, pose.open),
+            gloss: 0.0,
+            bottom_fade: motion.bottom_fade(),
+        };
+        lens::shell(cr, &shape, &glass, |cr| {
+            configure_crisp_context(cr);
+            let top = shape.cy - shape.height * 0.5;
+            // The glass trims its own content. Under a rounded clip Cairo places letters by a
+            // slightly different rule, so this keeps them where they will rest.
+            clip_inside(cr, shape.cx, top, shape.width, shape.height, pose.radius);
+            self.paint_content(cr, shape.cx, top, shape.width, shape.height)
+        })
+    }
+
+    /// Everything inside a shell whose outline is given in logical units.
+    fn paint_content(
+        &self,
+        cr: &Context,
+        center_x: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(), cairo::Error> {
+        let motion = self.motion;
+        let env_alpha = motion.content_envelope_alpha();
+        let Some(primary) = motion.faces.last().filter(|_| env_alpha > 0.004) else {
+            return Ok(());
+        };
+        let pop = motion.pose().pop_scale.max(0.05);
+        let middle = top + height * 0.5;
+        if (pop - 1.0).abs() > 1e-4 {
+            cr.translate(center_x, middle);
+            cr.scale(pop, pop);
+            cr.translate(-center_x, -middle);
+        }
+        let (width, height) = (width / pop, height / pop);
+        // Compact content stays centred while the pill's height breathes. An open player lays its
+        // content out from the top, and its buttons ride along with the lower edge.
+        let compact = 1.0 - smoothstep(0.0, 0.2, motion.expand_blend());
+        let top = middle - height * 0.5 + (height - motion.content_height()) * 0.5 * compact;
+        let last = motion.faces.len() - 1;
+        for (index, face) in motion.faces.iter().enumerate() {
+            let alpha = env_alpha * face.opacity;
+            if alpha <= 0.005 {
+                continue;
+            }
+            draw_media_face(
+                cr,
+                face,
+                index == last,
+                center_x,
+                top,
+                width,
+                height,
+                self.now,
+                self.animate,
+                self.scrub.filter(|_| index == last),
+                motion,
+                self.palette,
+                self.material,
+                self.font,
+                alpha,
+            )?;
+        }
+        draw_persistent_chrome(
+            cr,
+            &primary.card,
+            center_x,
+            top,
+            width,
+            height,
+            self.animate,
+            motion,
+            self.palette,
+            self.material,
+            self.font,
+            env_alpha,
+        )
+    }
+}
+
+/// Clip to the inside of the shell's hairline.
+fn clip_inside(cr: &Context, center_x: f64, top: f64, width: f64, height: f64, radius: f64) {
+    rounded_rect(
+        cr,
+        center_x - width * 0.5 + 1.0,
+        top + 1.0,
+        (width - 2.0).max(1.0),
+        (height - 2.0).max(1.0),
+        (radius - 1.0).max(0.0),
+    );
+    cr.clip();
 }
 
 impl Drop for Island {
@@ -2974,13 +3050,13 @@ fn draw_media_face(
                     } else {
                         0.0
                     },
-                    prev_pressed: is_primary_face && motion.active_pressed(ControlId::LyricPrev),
+                    prev_press: if is_primary_face { motion.press_depth(ControlId::LyricPrev) } else { 0.0 },
                     next_hover: if is_primary_face {
                         motion.control_focus(ControlId::LyricNext)
                     } else {
                         0.0
                     },
-                    next_pressed: is_primary_face && motion.active_pressed(ControlId::LyricNext),
+                    next_press: if is_primary_face { motion.press_depth(ControlId::LyricNext) } else { 0.0 },
                 };
                 let target_reel_text_w = (m.expanded_width
                     - (LYRICS_REEL_SIDE_PAD + karaoke::REEL_PAD_X) * 2.0)
@@ -3030,7 +3106,7 @@ fn draw_media_face(
             } else {
                 0.0
             },
-            is_primary_face && motion.active_pressed(ControlId::Prev),
+            if is_primary_face { motion.press_depth(ControlId::Prev) } else { 0.0 },
             palette,
             material.high_contrast,
             ctrl_alpha,
@@ -3046,7 +3122,7 @@ fn draw_media_face(
             } else {
                 0.0
             },
-            is_primary_face && motion.active_pressed(ControlId::PlayPause),
+            if is_primary_face { motion.press_depth(ControlId::PlayPause) } else { 0.0 },
             accent,
             palette,
             material.high_contrast,
@@ -3064,7 +3140,7 @@ fn draw_media_face(
                 } else {
                     0.0
                 },
-                is_primary_face && motion.active_pressed(ControlId::Captions),
+                if is_primary_face { motion.press_depth(ControlId::Captions) } else { 0.0 },
                 palette,
                 material.high_contrast,
                 ctrl_alpha,
@@ -3081,7 +3157,7 @@ fn draw_media_face(
             } else {
                 0.0
             },
-            is_primary_face && motion.active_pressed(ControlId::Next),
+            if is_primary_face { motion.press_depth(ControlId::Next) } else { 0.0 },
             palette,
             material.high_contrast,
             ctrl_alpha,
@@ -3224,7 +3300,7 @@ fn draw_persistent_chrome(
         cr,
         min_rect,
         motion.control_focus(ControlId::Minimize),
-        motion.active_pressed(ControlId::Minimize),
+        motion.press_depth(ControlId::Minimize),
         palette,
         material.high_contrast,
         ctrl_alpha,
@@ -3277,7 +3353,7 @@ fn draw_persistent_chrome(
                 ControlGlyph::ChevronLeft,
                 card.track_prev_enabled(),
                 motion.control_focus(ControlId::TrackPrev),
-                motion.active_pressed(ControlId::TrackPrev),
+                motion.press_depth(ControlId::TrackPrev),
                 palette,
                 material.high_contrast,
                 stepper_alpha,
@@ -3303,7 +3379,7 @@ fn draw_persistent_chrome(
                 ControlGlyph::ChevronRight,
                 card.track_next_enabled(),
                 motion.control_focus(ControlId::TrackNext),
-                motion.active_pressed(ControlId::TrackNext),
+                motion.press_depth(ControlId::TrackNext),
                 palette,
                 material.high_contrast,
                 stepper_alpha,
@@ -3722,19 +3798,14 @@ fn draw_switcher_chevron(
     glyph: ControlGlyph,
     sensitive: bool,
     focus: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     high_contrast: bool,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
-    let zoom = if !sensitive {
-        1.0
-    } else if pressed {
-        0.94
-    } else {
-        1.0 + 0.02 * focus
-    };
+    let pressed = press > PRESSED;
+    let zoom = if sensitive { button_zoom(0.94, press, focus) } else { 1.0 };
 
     cr.save()?;
     cr.translate(cx, cy);
@@ -3778,19 +3849,27 @@ fn draw_switcher_chevron(
     cr.restore()
 }
 
+/// Depth from which a button shows its pressed colours.
+const PRESSED: f64 = 0.05;
+
+fn button_zoom(full: f64, press: f64, focus: f64) -> f64 {
+    press_scale(full, press) * (1.0 + 0.02 * focus * (1.0 - press.clamp(0.0, 1.0)))
+}
+
 /// Top-right ghost/recessed icon button matching JANODI's `draw_icon_control`.
 #[allow(clippy::too_many_arguments)]
 fn draw_minimize_button(
     cr: &Context,
     rect: Rect,
     focus: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     high_contrast: bool,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
-    let zoom = if pressed { 0.94 } else { 1.0 + 0.02 * focus };
+    let pressed = press > PRESSED;
+    let zoom = button_zoom(0.94, press, focus);
 
     cr.save()?;
     cr.translate(cx, cy);
@@ -3838,17 +3917,14 @@ fn draw_caption_switch_button(
     badge: &str,
     font_family: &str,
     focus: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     high_contrast: bool,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
-    let zoom = if pressed {
-        0.95
-    } else {
-        1.0 + 0.02 * focus
-    };
+    let pressed = press > PRESSED;
+    let zoom = button_zoom(0.95, press, focus);
 
     cr.save()?;
     cr.translate(cx, cy);
@@ -3927,19 +4003,14 @@ fn draw_transport_button(
     glyph: ControlGlyph,
     sensitive: bool,
     focus: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     high_contrast: bool,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
-    let zoom = if !sensitive {
-        1.0
-    } else if pressed {
-        0.95
-    } else {
-        1.0 + 0.02 * focus
-    };
+    let pressed = press > PRESSED;
+    let zoom = if sensitive { button_zoom(0.95, press, focus) } else { 1.0 };
 
     cr.save()?;
     cr.translate(cx, cy);
@@ -4006,20 +4077,15 @@ fn draw_play_pause_button(
     sensitive: bool,
     play_blend: f64,
     focus: f64,
-    pressed: bool,
+    press: f64,
     accent: Rgb,
     palette: &Palette,
     high_contrast: bool,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
     let (cx, cy) = rect.center();
-    let zoom = if !sensitive {
-        1.0
-    } else if pressed {
-        0.95
-    } else {
-        1.0 + 0.02 * focus
-    };
+    let pressed = press > PRESSED;
+    let zoom = if sensitive { button_zoom(0.95, press, focus) } else { 1.0 };
 
     cr.save()?;
     cr.translate(cx, cy);
@@ -4949,81 +5015,151 @@ mod perf_bench {
         cr.set_operator(cairo::Operator::Over);
 
         let _guard = RasterScaleGuard::new(scale);
-        let pose = motion.pose();
-        if pose.open <= 0.002 {
+        if motion.pose().open <= 0.002 {
             return;
         }
-        let screen_center_x = logical_w * 0.5;
-        let center_x = screen_center_x + pose.x_offset;
-        cr.save().unwrap();
         configure_crisp_context(&cr);
         cr.scale(scale, scale);
+        let frame = Frame { motion, now, animate: true, scrub: None, palette, material, font };
+        frame.paint(&cr, logical_w * 0.5).unwrap();
+    }
 
-        pose.draw_shell(&cr, screen_center_x, palette, material, motion.hover_blend())
-            .unwrap();
-        let env_alpha = motion.content_envelope_alpha();
-        if env_alpha > 0.004 && !motion.faces.is_empty() {
-            let shell_x = center_x - pose.width * 0.5;
-            let shell_y = pose.top_y;
-            let inner_r = (pose.radius - 1.0).max(0.0);
-            cr.save().unwrap();
-            rounded_rect(
-                &cr,
-                shell_x + 1.0,
-                shell_y + 1.0,
-                (pose.width - 2.0).max(1.0),
-                (pose.height - 2.0).max(1.0),
-                inner_r,
-            );
-            cr.clip();
-            let shell_cy = shell_y + pose.height * 0.5;
-            if (pose.pop_scale - 1.0).abs() > 1e-4 {
-                cr.translate(center_x, shell_cy);
-                cr.scale(pose.pop_scale, pose.pop_scale);
-                cr.translate(-center_x, -shell_cy);
+    /// Every frame of the island through all its stages, with its drawing time.
+    fn lens_frames(scale: f64, mut each: impl FnMut(&str, &Motion<MediaCardView>, &mut ImageSurface, f64)) {
+        let font = "Sans";
+        let palette = Palette::default();
+        let material = Material { translucency: 60, compositor_blur: true, high_contrast: false };
+        let now = Instant::now();
+        let card = |key: &str, title: &str, lyrics: bool| {
+            let mut card = MediaCardView {
+                track_key: key.into(),
+                stack_pos: (0, 2),
+                player_name: "Player".into(),
+                title: title.into(),
+                captions: lyrics.then(timed_karaoke_timeline),
+                plain_lyrics: None,
+                caption_track_badge: None,
+                caption_track_label: None,
+                icon: TrackIcon::Cover(synth_cover(112)),
+                playing: true,
+                can_go_previous: true,
+                can_go_next: true,
+                can_toggle_play: true,
+                can_seek: true,
+                length_us: Some(180_000_000),
+                base_position_us: 6_500_000,
+                position_anchor: now,
+                rate: 0.0,
+                displayed_pos_secs: 6,
+                displayed_cue_index: lyrics.then_some(1),
+                timer_text: String::from("0:06/3:00"),
+                metrics: default_media_metrics(),
+            };
+            card.metrics = measure_media_card(&card, BASE_PANEL_WIDTH, MAX_VERSE_WIDTH, font);
+            card
+        };
+        let (first, second) = (card("a", "Midnight Boulevard", false), card("b", "Silver Water", true));
+        let (w, h) = ((700.0 * scale) as i32, (260.0 * scale) as i32);
+        let mut surface = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+        let mut motion = Motion::<MediaCardView>::default();
+        for (what, stage, card) in [
+            ("appear", Some(Stage::Compact), &first),
+            ("open", Some(Stage::Expanded), &first),
+            ("switch", Some(Stage::Expanded), &second),
+            ("collapse", Some(Stage::Compact), &second),
+            ("reopen", Some(Stage::Expanded), &second),
+            ("minimize", Some(Stage::Minimized), &second),
+            ("return", Some(Stage::Expanded), &second),
+            ("close", None, &second),
+        ] {
+            match stage {
+                Some(stage) => {
+                    let layout = card.target_layout();
+                    motion.show(card.clone(), stage, layout, 1, true, MediaCardView::same_track);
+                    motion.update_lyric_target(card.captions.is_some().then_some(1), false);
+                }
+                None => {
+                    motion.close(true);
+                }
             }
-            let (uw, uh) = motion.unscaled_size();
-            let base_top = shell_cy - uh * 0.5;
-            for face in &motion.faces {
-                draw_media_face(
-                    &cr,
-                    face,
-                    true,
-                    center_x,
-                    base_top,
-                    uw,
-                    uh,
-                    now,
-                    true,
-                    None,
-                    motion,
-                    palette,
-                    material,
-                    font,
-                    env_alpha,
-                )
-                .unwrap();
+            for frame in 0..400 {
+                let moving = motion.advance(1.0 / 144.0, false);
+                let started = Instant::now();
+                render_jamewi_frame(
+                    &surface, scale, f64::from(w) / scale, now, &motion, &palette, material, font,
+                );
+                each(what, &motion, &mut surface, started.elapsed().as_secs_f64() * 1000.0);
+                if !moving {
+                    break;
+                }
+                assert!(frame < 399, "{what} never came to rest");
             }
-            if let Some(current) = motion.faces.last() {
-                draw_persistent_chrome(
-                    &cr,
-                    &current.card,
-                    center_x,
-                    base_top,
-                    uw,
-                    uh,
-                    true,
-                    motion,
-                    palette,
-                    material,
-                    font,
-                    env_alpha,
-                )
-                .unwrap();
-            }
-            cr.restore().unwrap();
         }
-        cr.restore().unwrap();
+        assert!(motion.is_hidden_at_rest());
+    }
+
+    #[test]
+    fn moving_glass_hands_over_to_the_resting_shell_without_a_visible_step() {
+        for scale in [1.0, 1.2] {
+            let mut previous: Option<(bool, Vec<u8>)> = None;
+            let mut handovers = 0;
+            lens_frames(scale, |what, motion, surface, _| {
+                let rests = motion.lift() == 0.0;
+                let pixels = surface.data().unwrap().to_vec();
+                if let Some((rested, before)) = &previous
+                    && !*rested
+                    && rests
+                {
+                    let step = before.iter().zip(&pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    assert!(step <= 36, "{what} at {scale}x jumps by {step} when it comes to rest");
+                    handovers += 1;
+                }
+                previous = Some((rests, pixels));
+            });
+            assert!(handovers >= 7, "{handovers}");
+        }
+    }
+
+    #[test]
+    fn repainting_only_what_moved_covers_every_changed_pixel() {
+        let scale = 1.2;
+        let mut previous: Option<(Vec<u8>, Option<(i32, i32, i32, i32)>)> = None;
+        lens_frames(scale, |what, motion, surface, _| {
+            let area = Island::shell_widget_rect(motion, surface.width(), surface.height(), scale);
+            let stride = surface.stride() as usize;
+            let pixels = surface.data().unwrap().to_vec();
+            if let Some((before, earlier)) = &previous {
+                for (i, (a, b)) in before.iter().zip(&pixels).enumerate() {
+                    let (x, y) = ((i % stride / 4) as i32, (i / stride) as i32);
+                    let inside = [area, *earlier]
+                        .iter()
+                        .flatten()
+                        .any(|r| x >= r.0 && y >= r.1 && x < r.2 && y < r.3);
+                    assert!(a == b || inside, "{what}: pixel {x},{y} changed outside the repaint");
+                }
+            }
+            previous = Some((pixels, area));
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn lens_frame_times() {
+        for scale in [1.0, 1.2, 2.0] {
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                lens_frames(scale, |_, _, _, ms| times.push(ms));
+            }
+            times.sort_by(f64::total_cmp);
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+            println!(
+                "scale {scale}: mean {mean:.2} ms, 99% under {:.2} ms, worst {:.2} ms over {} frames",
+                at(0.99),
+                at(1.0),
+                times.len()
+            );
+        }
     }
 
     #[test]
@@ -5043,7 +5179,7 @@ mod perf_bench {
         let mut results = Vec::new();
         let mut diffs = Vec::new();
 
-        for (scale_tag, scale) in [("1x", 1.0_f64), ("2x", 2.0_f64)] {
+        for (scale_tag, scale) in [("1x", 1.0_f64), ("1.2x", 1.2_f64), ("2x", 2.0_f64)] {
             let px_w = (logical_w * scale) as i32;
             let px_h = (logical_h * scale) as i32;
             let surf = ImageSurface::create(Format::ARgb32, px_w, px_h).unwrap();

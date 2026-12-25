@@ -477,7 +477,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jamewi"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "futures-channel",
@@ -682,8 +682,8 @@ dependencies = [
 
 [[package]]
 name = "reko-lib"
-version = "1.1.0"
-source = "git+https://github.com/RekoSK/ReLib?rev=013d27c603480bdeb32777799187f6114cf909fa#013d27c603480bdeb32777799187f6114cf909fa"
+version = "2.0.0"
+source = "git+https://github.com/RekoSK/ReLib?rev=264ac6315c55076b27840f5f0798aa854e848910#264ac6315c55076b27840f5f0798aa854e848910"
 dependencies = [
  "gtk",
  "serde",

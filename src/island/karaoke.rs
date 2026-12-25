@@ -8,11 +8,12 @@ use std::rc::Rc;
 use gtk::cairo::{self, Context};
 use gtk::pango::{EllipsizeMode, Layout, Weight, SCALE};
 
-use super::{
+use super::{PRESSED,
     color, lerp, lerp_rgb, make_layout, rounded_rect, smoothstep, with_measure_context, Palette,
     Rect, Rgb, COMPACT_TITLE_SIZE,
 };
 use crate::captions::{Cue, Timeline};
+use crate::motion::press_scale;
 
 pub(super) const REEL_HEIGHT: f64 = 74.0;
 pub(super) const REEL_ROW_PITCH: f64 = 24.0;
@@ -28,9 +29,9 @@ const SHAPE_CACHE_CAPACITY: usize = 24;
 pub(super) struct ReelInteraction {
     pub can_seek: bool,
     pub prev_hover: f64,
-    pub prev_pressed: bool,
+    pub prev_press: f64,
     pub next_hover: f64,
-    pub next_pressed: bool,
+    pub next_press: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -400,7 +401,7 @@ pub(super) fn draw_reel(
                     h: REEL_ROW_HIT_H,
                 },
                 interaction.prev_hover,
-                interaction.prev_pressed,
+                interaction.prev_press,
                 palette,
                 high_contrast,
                 alpha,
@@ -416,7 +417,7 @@ pub(super) fn draw_reel(
                     h: REEL_ROW_HIT_H,
                 },
                 interaction.next_hover,
-                interaction.next_pressed,
+                interaction.next_press,
                 palette,
                 high_contrast,
                 alpha,
@@ -452,15 +453,18 @@ pub(super) fn draw_reel(
         } else {
             0.0
         };
-        let row_pressed =
-            (is_prev && interaction.prev_pressed) || (is_next && interaction.next_pressed);
+        let row_press = if is_prev {
+            interaction.prev_press
+        } else if is_next {
+            interaction.next_press
+        } else {
+            0.0
+        };
+        let row_pressed = row_press > PRESSED;
 
         let size_scale = lerp(neighbor_scale, 1.0, focus);
-        let interact_scale = if row_pressed {
-            0.975
-        } else {
-            1.0 + 0.015 * row_hover * (1.0 - focus)
-        };
+        let interact_scale = press_scale(0.975, row_press)
+            * (1.0 + 0.015 * row_hover * (1.0 - focus) * (1.0 - row_press.clamp(0.0, 1.0)));
         let scale = size_scale * interact_scale;
 
         let neighbor_alpha = lerp(dim_base, 0.92, if row_pressed { 1.0 } else { row_hover });
@@ -542,16 +546,17 @@ fn draw_neighbor_pill(
     cr: &Context,
     rect: Rect,
     hover: f64,
-    pressed: bool,
+    press: f64,
     palette: &Palette,
     high_contrast: bool,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
+    let pressed = press > PRESSED;
     if !pressed && hover <= 0.005 {
         return Ok(());
     }
     let (cx, cy) = rect.center();
-    let zoom: f64 = if pressed { 0.985 } else { 1.0 };
+    let zoom = press_scale(0.985, press);
     cr.save()?;
     cr.translate(cx, cy);
     if (zoom - 1.0).abs() >= 1e-4 {

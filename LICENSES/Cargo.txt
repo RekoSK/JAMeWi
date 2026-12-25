@@ -1,4 +1,4 @@
-Cargo dependency notices for jamewi 1.0.0
+Cargo dependency notices for jamewi 1.1.0
 
 Targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
 Includes build dependencies and all optional features in this resolution.
@@ -378,8 +378,8 @@ quote 1.0.47  |  MIT OR Apache-2.0
   [62c7a1e35f56] LICENSE-APACHE
   [23f18e03dc49] LICENSE-MIT
 
-reko-lib 1.1.0  |  MIT
-  git+https://github.com/RekoSK/ReLib?rev=013d27c603480bdeb32777799187f6114cf909fa#013d27c603480bdeb32777799187f6114cf909fa
+reko-lib 2.0.0  |  MIT
+  git+https://github.com/RekoSK/ReLib?rev=264ac6315c55076b27840f5f0798aa854e848910#264ac6315c55076b27840f5f0798aa854e848910
   [546292f6db44] LICENSE
   [5749785c8bde] LICENSES/LGPL-2.1.txt
   [20b2224c60fc] LICENSES/README.md

@@ -4,5 +4,7 @@
 /packaging/*.pkg.tar.*
 /dist/
 /fix.md
+/previews/
 /AGENTS.md
 /CLAUDE.md
+/.cargo/

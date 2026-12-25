@@ -14,9 +14,10 @@ use gtk::cairo::{self, Context, FillRule, LineJoin, RectangleInt};
 use gtk::cairo::Region;
 use reko_lib::appearance::{lerp_rgb, Palette, Rgb};
 use reko_lib::island_peer::{
-    compute_multi_exit_circle_x_offset, compute_multi_placement, IslandRole, IslandSlotState,
-    PeerSlot, PlacementConfig,
+    compute_multi_exit_circle_x_offset, compute_multi_placement, slide_tuning, IslandRole,
+    IslandSlotState, PeerSlot, PlacementConfig,
 };
+use reko_lib::lens::{Lift, Shape, SpringTuning, GATHER, SPREAD};
 use reko_lib::snake_progress::SnakeMotion;
 use reko_lib::wayland_blur::RegionScratch;
 #[cfg(test)]
@@ -90,6 +91,25 @@ pub struct ShellPose {
     pub open: f64,
 }
 
+/// Distance and strength of each step of the shell's drop shadow.
+pub const SHADOW_STEPS: [(f64, f64); 3] = [(1.4, 0.85), (4.0, 0.50), (6.6, 0.18)];
+
+/// Colour, opacity and width of the shell's hairline.
+pub fn shell_rim(palette: &Palette, material: Material, hover_blend: f64) -> (Rgb, f64, f64) {
+    let rim = lerp_rgb(palette.rim_stroke(), palette.text_primary, 0.18 * hover_blend);
+    if material.high_contrast {
+        (rim, 1.0, 1.8)
+    } else {
+        (rim, 0.45 + 0.15 * hover_blend, 1.0)
+    }
+}
+
+/// Size of a control under the pointer. `full` is its scale when held down, and the release
+/// swings a little past its resting size.
+pub fn press_scale(full: f64, press: f64) -> f64 {
+    1.0 - (1.0 - full) * 1.35 * press
+}
+
 impl ShellPose {
     pub const HIDDEN: Self = Self {
         x_offset: 0.0,
@@ -123,14 +143,7 @@ impl ShellPose {
 
         let fill_rgb = palette.ring_fill();
         let fill_alpha = material.panel_opacity() * shell_alpha;
-        let base_rim = palette.rim_stroke();
-        let rim = lerp_rgb(base_rim, palette.text_primary, 0.18 * hover_blend);
-        let rim_alpha = if material.high_contrast {
-            1.0
-        } else {
-            0.45 + 0.15 * hover_blend
-        };
-        let rim_line_w: f64 = if material.high_contrast { 1.8 } else { 1.0 };
+        let (rim, rim_alpha, rim_line_w) = shell_rim(palette, material, hover_blend);
 
         let mat = cr.matrix();
         let can_cache = self.open >= 0.998
@@ -164,6 +177,8 @@ impl ShellPose {
             let (dsx, dsy) = cr.target().device_scale();
             let eff_sx = mat.xx() * if dsx.is_finite() && dsx > 0.05 { dsx } else { 1.0 };
             let eff_sy = mat.yy() * if dsy.is_finite() && dsy > 0.05 { dsy } else { 1.0 };
+            // Whole pixels at every scale, so the copy lands exactly where the shell was asked for.
+            let (pad_x, pad_y) = ((PAD * eff_sx).ceil() / eff_sx, (PAD * eff_sy).ceil() / eff_sy);
             let x_floor = (x * eff_sx).floor() / eff_sx;
             let y_floor = (y * eff_sy).floor() / eff_sy;
             let x_sub = x - x_floor;
@@ -197,16 +212,16 @@ impl ShellPose {
                     }
                     return Ok(vec[0].1.clone());
                 }
-                let dev_w = ((w + PAD * 2.0).ceil() * eff_sx).ceil().max(1.0) as i32;
-                let dev_h = ((h + PAD * 2.0 + 4.0).ceil() * eff_sy).ceil().max(1.0) as i32;
+                let dev_w = ((w + pad_x * 2.0).ceil() * eff_sx).ceil().max(1.0) as i32;
+                let dev_h = ((h + pad_y * 2.0 + 4.0).ceil() * eff_sy).ceil().max(1.0) as i32;
                 let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, dev_w, dev_h)?;
                 surf.set_device_scale(eff_sx, eff_sy);
                 {
                     let ctx = Context::new(&surf)?;
                     Self::draw_shell_uncached(
                         &ctx,
-                        PAD + x_sub,
-                        PAD + y_sub,
+                        pad_x + x_sub,
+                        pad_y + y_sub,
                         w,
                         h,
                         r,
@@ -226,7 +241,7 @@ impl ShellPose {
                 Ok(surf)
             })?;
             cr.save()?;
-            cr.set_source_surface(&surf, x_floor - PAD, y_floor - PAD)?;
+            cr.set_source_surface(&surf, x_floor - pad_x, y_floor - pad_y)?;
             cr.source().set_filter(gtk::cairo::Filter::Nearest);
             cr.paint()?;
             return cr.restore();
@@ -281,7 +296,7 @@ impl ShellPose {
         cr.set_fill_rule(FillRule::Winding);
         cr.set_line_join(LineJoin::Round);
         cr.set_line_width(2.8);
-        for (expand, weight) in [(1.4, 0.85), (4.0, 0.50), (6.6, 0.18)] {
+        for (expand, weight) in SHADOW_STEPS {
             cr.new_path();
             rounded_rect(
                 cr,
@@ -454,6 +469,9 @@ impl<T> Face<T> {
 
 pub struct Motion<T> {
     x_offset: Spring,
+    /// Spring of `x_offset`, at the pace of the island that changed, so the gap stays steady.
+    slide: SpringTuning,
+    placed_slot: IslandSlotState,
     shown_at_us: u64,
     peers: Vec<PeerSlot>,
     max_half_span: f64,
@@ -464,6 +482,9 @@ pub struct Motion<T> {
     top_y: Spring,
     expand: Spring,
     minimize: Spring,
+    lift: Lift,
+    /// The shell is on its way to another stage, rather than following its content.
+    changing_stage: bool,
     play_blend: Spring,
     icon_pop: Spring,
     stack_chrome: Spring,
@@ -479,8 +500,10 @@ pub struct Motion<T> {
     track_next_focus: Spring,
     hovered_control: Option<ControlId>,
     pressed_control: Option<ControlId>,
+    /// Depth of the last press, `1.0` when held. It outlives the press to spring back.
+    press: Spring,
+    press_control: Option<ControlId>,
     pill_hold: f64,
-    initial_pill_expand: bool,
     in_place_morph: bool,
     exit_phase: ExitPhase,
     exit_hold: f64,
@@ -500,6 +523,8 @@ impl<T> Default for Motion<T> {
     fn default() -> Self {
         Self {
             x_offset: Spring::at(0.0),
+            slide: SPREAD,
+            placed_slot: IslandSlotState::HIDDEN,
             shown_at_us: 0,
             peers: Vec::new(),
             max_half_span: 410.0,
@@ -510,6 +535,8 @@ impl<T> Default for Motion<T> {
             top_y: Spring::at(SURFACE_TOP),
             expand: Spring::at(0.0),
             minimize: Spring::at(0.0),
+            lift: Lift::default(),
+            changing_stage: false,
             play_blend: Spring::at(1.0),
             icon_pop: Spring::at(0.0),
             stack_chrome: Spring::at(0.0),
@@ -525,8 +552,9 @@ impl<T> Default for Motion<T> {
             track_next_focus: Spring::at(0.0),
             hovered_control: None,
             pressed_control: None,
+            press: Spring::at(0.0),
+            press_control: None,
             pill_hold: 0.0,
-            initial_pill_expand: false,
             in_place_morph: false,
             exit_phase: ExitPhase::None,
             exit_hold: 0.0,
@@ -602,10 +630,6 @@ impl<T> Motion<T> {
         }
     }
 
-    fn any_horizontal_peer(&self) -> bool {
-        self.peers.iter().any(|p| p.state.occupies_horizontal_row())
-    }
-
     #[allow(dead_code)]
     pub fn set_peer(&mut self, peer: IslandSlotState, animate: bool) -> bool {
         let peer_role = if self.self_tie_left {
@@ -639,6 +663,7 @@ impl<T> Motion<T> {
         if unchanged {
             return false;
         }
+        self.slide = slide_tuning(&self.peers, &sanitized);
         self.peers = sanitized;
         self.recompute_x_goal(false, animate)
     }
@@ -661,6 +686,13 @@ impl<T> Motion<T> {
         }
 
         let own = self.slot_state();
+        if !own.approx_eq(self.placed_slot) {
+            let room = |slot: IslandSlotState| {
+                if slot.occupies_horizontal_row() { slot.target_width } else { 0.0 }
+            };
+            self.slide = if room(own) < room(self.placed_slot) { GATHER } else { SPREAD };
+            self.placed_slot = own;
+        }
         let cfg = self.placement_config();
         let role = self.effective_role();
 
@@ -743,10 +775,9 @@ impl<T> Motion<T> {
         }
         let (base_w, base_h) = self.unscaled_size();
         let min_t = smoothstep(0.0, 1.0, self.minimize.value.clamp(0.0, 1.0));
-        let base_pop = lerp(lerp(0.58, 1.0, smoothstep(0.0, 0.90, open)), 1.0, min_t);
-        let shell_pressed = self.active_pressed(ControlId::Shell);
-        let interactive_zoom = if shell_pressed { 0.98 } else { 1.0 };
-        let pop_scale = base_pop * interactive_zoom;
+        // The first bead is a small drop that lands with a slight rebound.
+        let base_pop = lerp(lerp(0.30, 1.0, self.open.value.max(0.0)), 1.0, min_t);
+        let pop_scale = base_pop * press_scale(0.98, self.press_depth(ControlId::Shell));
 
         let w = base_w * pop_scale;
         let h = base_h * pop_scale;
@@ -769,6 +800,52 @@ impl<T> Motion<T> {
             pop_scale,
             open,
         }
+    }
+
+    /// How far the glass has lifted, `0.0` at rest.
+    pub fn lift(&self) -> f64 {
+        self.lift.get()
+    }
+
+    /// Outline of the moving glass. Speed swells the side that leads and thins the pill, and a
+    /// pill on its way up or down stretches into a drop.
+    pub fn lens_shape(&self, screen_center_x: f64) -> Shape {
+        let pose = self.pose();
+        let (vw, vh) = (self.width.velocity, self.height.velocity);
+        let vx = self.x_offset.velocity.abs();
+        let expand = self.expand.value;
+        let compact = 1.0 - smoothstep(0.05, 0.45, expand);
+        let thin = ((vw.abs() + vx * 0.6) * 0.0052).min(7.0) * compact;
+        let fall = (self.top_y.velocity.abs() * 0.022).min(13.0) * compact;
+        let width = (pose.width + (vx * 0.014).min(12.0) * compact - fall * 0.75).max(10.0);
+        let height = (pose.height - thin + fall).max(10.0);
+        let half = width.min(height) * 0.5;
+        // Rounder in motion, less so once the player is nearly open.
+        let round = 0.72 * self.lift.get() * lerp(1.0, 0.16, smoothstep(0.45, 0.90, expand));
+        Shape {
+            cx: screen_center_x + pose.x_offset,
+            cy: pose.top_y + pose.height * 0.5,
+            width,
+            height,
+            radius: lerp(pose.radius, half.min(66.0).max(pose.radius), round).min(half),
+            hole: 0.0,
+            top: 0.0,
+            bottom: (vh * 0.0088).clamp(-13.0, 22.0).min(width * 0.055),
+            side: (vw * 0.0040 - vh * 0.0005).clamp(-3.0, 9.0).min(height * 0.055),
+        }
+    }
+
+    /// Strength of the content fade along the travelling bottom edge.
+    pub fn bottom_fade(&self) -> f64 {
+        (self.height.velocity.abs() * 0.00055).min(1.0)
+    }
+
+    /// Height the content is laid out for. A pill that swings a little too thin keeps its content
+    /// centred, while a minimizing one takes it along.
+    pub fn content_height(&self) -> f64 {
+        let height = self.unscaled_size().1;
+        let min_t = smoothstep(0.0, 1.0, self.minimize.value.clamp(0.0, 1.0));
+        height + (CIRCLE_SIZE - height).max(0.0) * (1.0 - min_t)
     }
 
     pub fn content_envelope_alpha(&self) -> f64 {
@@ -1004,6 +1081,7 @@ impl<T> Motion<T> {
             &mut self.track_next_focus,
             control == Some(ControlId::TrackNext),
         );
+        self.aim_press(animate);
         changed && animate
     }
 
@@ -1011,18 +1089,35 @@ impl<T> Motion<T> {
         self.hovered_control
     }
 
-    pub fn set_pressed(&mut self, pressed: Option<ControlId>) -> bool {
+    pub fn set_pressed(&mut self, pressed: Option<ControlId>, animate: bool) -> bool {
         let prev = self.pressed_control;
         self.pressed_control = pressed;
-        prev != pressed
+        self.aim_press(animate);
+        prev != pressed && animate
     }
 
-    pub fn take_pressed(&mut self) -> Option<ControlId> {
-        self.pressed_control.take()
+    pub fn take_pressed(&mut self, animate: bool) -> Option<ControlId> {
+        let pressed = self.pressed_control.take();
+        self.aim_press(animate);
+        pressed
     }
 
-    pub fn active_pressed(&self, id: ControlId) -> bool {
-        self.pressed_control == Some(id) && self.hovered_control == Some(id)
+    /// How deep a control is pressed: `1.0` when held, below zero while it springs back.
+    pub fn press_depth(&self, id: ControlId) -> f64 {
+        if self.press_control == Some(id) { self.press.value } else { 0.0 }
+    }
+
+    /// Follow the held control, as long as the pointer stays on it.
+    fn aim_press(&mut self, animate: bool) {
+        let held = self.pressed_control.filter(|id| self.hovered_control == Some(*id));
+        if held.is_some() && held != self.press_control {
+            self.press_control = held;
+            self.press.snap(0.0);
+        }
+        self.press.goal = f64::from(held.is_some());
+        if !animate {
+            self.press.snap(self.press.goal);
+        }
     }
 
     pub fn control_focus(&self, id: ControlId) -> f64 {
@@ -1045,12 +1140,14 @@ impl<T> Motion<T> {
         self.pressed_control = None;
         self.stage_goal = None;
         self.pill_hold = 0.0;
-        self.initial_pill_expand = false;
         self.in_place_morph = false;
         self.counter_roll = None;
         let _ = self.set_hovered(false, None, animate);
 
         if !animate {
+            self.lift.snap_to_rest();
+            self.press.snap(0.0);
+            self.changing_stage = false;
             self.exit_phase = ExitPhase::None;
             self.exit_hold = 0.0;
             self.suppress_right_text = false;
@@ -1219,6 +1316,7 @@ impl<T> Motion<T> {
         }
 
         self.open.goal = 1.0;
+        self.changing_stage |= was_hidden || was_closing || prev_stage != Some(stage);
 
         let matched_current = self
             .faces
@@ -1271,7 +1369,6 @@ impl<T> Motion<T> {
                     self.icon_pop.velocity = -4.0;
                     if was_hidden && stage == Stage::Compact {
                         self.pill_hold = PILL_EXPAND_DELAY;
-                        self.initial_pill_expand = true;
                     }
                 } else {
                     self.in_place_morph = prev_stage == Some(stage);
@@ -1283,7 +1380,6 @@ impl<T> Motion<T> {
         match stage {
             Stage::Minimized => {
                 self.pill_hold = 0.0;
-                self.initial_pill_expand = false;
                 self.expand.goal = 0.0;
                 self.minimize.goal = 1.0;
                 self.width.goal = MINIMIZED_WIDTH;
@@ -1303,7 +1399,6 @@ impl<T> Motion<T> {
             }
             Stage::Expanded => {
                 self.pill_hold = 0.0;
-                self.initial_pill_expand = false;
                 self.expand.goal = 1.0;
                 self.minimize.goal = 0.0;
                 self.width.goal = exp_w;
@@ -1313,8 +1408,10 @@ impl<T> Motion<T> {
         }
 
         if !animate {
+            self.lift.snap_to_rest();
+            self.press.snap(0.0);
+            self.changing_stage = false;
             self.pill_hold = 0.0;
-            self.initial_pill_expand = false;
             self.in_place_morph = false;
             self.open.snap(1.0);
             match stage {
@@ -1428,71 +1525,69 @@ impl<T> Motion<T> {
             }
         }
 
-        let shell_omega = match self.exit_phase {
-            ExitPhase::PopOut => 30.0,
-            _ => 28.0,
+        let open = match self.exit_phase {
+            ExitPhase::PopOut => (26.0, 1.0),
+            _ => (19.0, 0.62),
         };
-        let (w_omega, w_zeta, h_omega, h_zeta, top_omega, expand_omega, min_omega) = if closing {
-            (27.0, 1.0, 27.0, 1.0, 30.0, 32.0, 30.0)
-        } else if self.in_place_morph {
-            // Critically damped container morph between soundtracks (zero overshoot/clipping).
-            match self.stage_goal {
-                Some(Stage::Expanded) => (28.0, 1.0, 28.0, 1.0, 30.0, 30.0, 30.0),
-                _ => (26.0, 1.0, 28.0, 1.0, 30.0, 30.0, 32.0),
+        let critical = |omega: f64| (omega, 1.0);
+        // Springs of the width, height and top edge, then of the expansion and minimizing.
+        let (width, height, top, expand_omega, min_omega) = if closing {
+            // Drawn up first, then gathered into the 50 × 50 circle with hardly a rebound.
+            (GATHER, (24.0, 0.84), critical(30.0), 32.0, 30.0)
+        } else if self.stage_goal == Some(Stage::Minimized) {
+            // Crisp critically damped upward tuck into the top screen edge (zero bezel bounce).
+            // Faster vertical/size tuck than the lateral slide, so when minimizing beside peers,
+            // JAMeWi arcs up into the top tray cleanly.
+            (critical(32.0), critical(32.0), critical(32.0), 34.0, 32.0)
+        } else if self.in_place_morph || !self.changing_stage {
+            // The shell follows its content, a new verse or soundtrack: critically damped, so
+            // nothing overshoots or clips.
+            match (self.stage_goal, self.in_place_morph) {
+                (Some(Stage::Expanded), true) => {
+                    (critical(28.0), critical(28.0), critical(30.0), 30.0, 30.0)
+                }
+                (Some(Stage::Expanded), false) => {
+                    (critical(22.0), critical(30.0), critical(30.0), 30.0, 30.0)
+                }
+                (_, true) => (critical(26.0), critical(28.0), critical(30.0), 30.0, 32.0),
+                (_, false) => (critical(22.0), critical(28.0), critical(30.0), 30.0, 32.0),
             }
         } else {
+            // Coming back down, the drop lands softly.
+            let top = if self.minimize.value > 0.02 { SPREAD } else { critical(30.0) };
             match self.stage_goal {
-                Some(Stage::Expanded) => {
-                    if self.expand.value >= 0.98 && self.minimize.value <= 0.02 {
-                        // Already expanded: smooth critically damped in-place width resize.
-                        (22.0, 1.0, 30.0, 1.0, 30.0, 30.0, 30.0)
-                    } else if self.minimize.value > 0.02 && self.any_horizontal_peer() {
-                        // Unminimizing onto the shared x-axis beside peers: pair vertical drop
-                        // and morph with the lateral x_offset spring (omega = 26.0) so all
-                        // islands settle side-by-side in lockstep.
-                        (26.0, 1.0, 26.0, 1.0, 26.0, 26.0, 26.0)
-                    } else {
-                        // Paired critically damped hover morph (98% settled under 200ms, zero text wobble).
-                        (30.0, 1.0, 30.0, 1.0, 30.0, 30.0, 30.0)
-                    }
-                }
-                // Crisp critically damped upward tuck into the top screen edge (zero bezel bounce).
-                // Faster vertical/size tuck (32.0) than lateral x_offset (26.0) so when minimizing
-                // beside peers, JAMeWi arcs up into the top tray cleanly.
-                Some(Stage::Minimized) => (32.0, 1.0, 32.0, 1.0, 32.0, 34.0, 32.0),
-                _ => {
-                    if self.pill_hold > 0.0 {
-                        (30.0, 1.0, 30.0, 1.0, 30.0, 32.0, 32.0)
-                    } else if self.minimize.value > 0.02 && self.any_horizontal_peer() {
-                        (26.0, 1.0, 26.0, 1.0, 26.0, 26.0, 26.0)
-                    } else if self.expand.value > 0.02 || self.minimize.value > 0.02 {
-                        // Asymmetric snappier unhover collapse (`omega = 35.0`, critically damped).
-                        (35.0, 1.0, 35.0, 1.0, 35.0, 35.0, 35.0)
-                    } else if self.initial_pill_expand {
-                        // Initial circle-to-pill pop-out expansion with subtle spring settle.
-                        (23.0, 0.85, 28.0, 1.0, 30.0, 30.0, 32.0)
-                    } else {
-                        // In-place verse width resize: critically damped, zero overshoot/clipping.
-                        (22.0, 1.0, 28.0, 1.0, 30.0, 30.0, 32.0)
-                    }
-                }
+                // The sides part first, then the glass pours down.
+                Some(Stage::Expanded) => (SPREAD, (14.5, 0.76), top, 15.0, 24.0),
+                _ if self.pill_hold > 0.0 => (critical(30.0), critical(30.0), top, 32.0, 32.0),
+                // Drawn back up first, then gathered in. Quicker, and it hardly rebounds.
+                _ if self.width.goal < self.width.value => (GATHER, (24.0, 0.84), top, 30.0, 30.0),
+                _ => (SPREAD, (24.0, 0.84), top, 30.0, 26.0),
             }
         };
 
-        let width_moving = self.width.advance_damped(dt_clamped, w_omega, w_zeta);
-        let height_moving = self.height.advance_damped(dt_clamped, h_omega, h_zeta);
-        if self.initial_pill_expand && self.pill_hold == 0.0 && !width_moving {
-            self.initial_pill_expand = false;
-        }
-        if self.in_place_morph && !width_moving && !height_moving {
+        let glide = |spring: &mut Spring, (omega, zeta): SpringTuning| {
+            spring.advance_damped(dt_clamped, omega, zeta) && spring.settle_pixels()
+        };
+        let width_moving = glide(&mut self.width, width);
+        let height_moving = glide(&mut self.height, height);
+        let top_moving = glide(&mut self.top_y, top);
+        if self.pill_hold == 0.0 && !width_moving && !height_moving && !top_moving {
+            self.changing_stage = false;
             self.in_place_morph = false;
         }
+        self.aim_press(true);
+        let press_moving = if self.press.goal > 0.5 {
+            self.press.advance_critical(dt_clamped, 34.0)
+        } else {
+            self.press.advance_damped(dt_clamped, 21.0, 0.42)
+        };
 
-        let mut moving = self.open.advance_critical(dt_clamped, shell_omega)
-            | self.x_offset.advance_critical(dt_clamped, 26.0)
+        let mut moving = self.open.advance_damped(dt_clamped, open.0, open.1)
+            | glide(&mut self.x_offset, self.slide)
             | width_moving
             | height_moving
-            | self.top_y.advance_critical(dt_clamped, top_omega)
+            | top_moving
+            | press_moving
             | self.expand.advance_critical(dt_clamped, expand_omega)
             | self.minimize.advance_critical(dt_clamped, min_omega)
             | self.play_blend.advance_critical(dt_clamped, 34.0)
@@ -1509,6 +1604,13 @@ impl<T> Motion<T> {
             | self.track_prev_focus.advance_critical(dt_clamped, 58.0)
             | self.track_next_focus.advance_critical(dt_clamped, 58.0)
             | (self.pill_hold > 0.0);
+
+        let speed = (self.width.velocity.abs())
+            .max(self.height.velocity.abs() * 0.8)
+            .max(self.top_y.velocity.abs() * 1.4)
+            .max(self.x_offset.velocity.abs() * 1.3)
+            .max(self.open.velocity.abs() * 90.0);
+        moving |= self.lift.advance(dt_clamped, speed, 45.0, 620.0);
 
         if let Some(ls) = &mut self.lyric_scroll {
             moving |= ls.advance_critical(dt_clamped, LYRIC_SCROLL_OMEGA);
@@ -1670,6 +1772,46 @@ pub fn rounded_rect(cr: &Context, x: f64, y: f64, width: f64, height: f64, radiu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slides_at_the_pace_of_the_island_that_changed() {
+        let peer = |width| PeerSlot {
+            role: IslandRole::Reisland,
+            state: IslandSlotState {
+                visible: true,
+                shown_at_us: 1,
+                target_width: width,
+                minimized: false,
+            },
+        };
+        let mut motion = Motion::<u8>::default();
+        motion.set_peers(&[peer(84.0)], true);
+        motion.set_peers(&[peer(372.0)], true);
+        assert_eq!(motion.slide, reko_lib::motion::SPREAD);
+        motion.set_peers(&[peer(84.0)], true);
+        assert_eq!(motion.slide, reko_lib::motion::GATHER);
+    }
+
+    #[test]
+    fn without_animations_the_glass_never_lifts() {
+        let mut motion = Motion::<u32>::default();
+        let layout = TargetLayout {
+            pill_width: 256.0,
+            expanded_size: (336.0, EXPANDED_HEIGHT),
+            stacked: false,
+        };
+        for stage in [Stage::Compact, Stage::Expanded, Stage::Minimized, Stage::Compact] {
+            motion.show(1, stage, layout, 1_000, false, |a, b| a == b);
+            motion.set_hovered(true, Some(ControlId::PlayPause), false);
+            assert!(!motion.set_pressed(Some(ControlId::PlayPause), false));
+            assert_eq!(motion.press_depth(ControlId::PlayPause), 1.0);
+            assert_eq!(motion.take_pressed(false), Some(ControlId::PlayPause));
+            assert_eq!((motion.lift(), motion.press_depth(ControlId::PlayPause)), (0.0, 0.0));
+            assert!(!motion.advance(1.0 / 144.0, false) && motion.lift() == 0.0);
+        }
+        motion.close(false);
+        assert_eq!(motion.lift(), 0.0);
+    }
 
     #[test]
     fn live_compositor_blur_uses_full_frosted_tint() {
@@ -2034,7 +2176,7 @@ mod tests {
         for step in 0..240 {
             let moving = jamewi.advance(1.0 / 120.0, false);
             let pose = jamewi.pose();
-            assert!(pose.x_offset >= prev_x - 1e-4 && pose.x_offset <= 0.02);
+            assert!(pose.x_offset <= 0.3 && (pose.x_offset >= prev_x - 1e-4 || pose.x_offset > -0.1));
             assert!(pose.top_y <= prev_y + 1e-4 && pose.top_y >= MINIMIZED_TOP_Y - 0.05);
             if step == 10 {
                 saw_midflight = true;
@@ -2055,7 +2197,7 @@ mod tests {
         assert!(jamewi.pose().x_offset.abs() < 0.05);
         assert!((jamewi.pose().top_y - MINIMIZED_TOP_Y).abs() < 0.05);
 
-        // Unminimize while JANODI is still showing: joins the shared x-axis smoothly with no overshoot.
+        // Unminimize while JANODI is still showing: joins the shared x-axis with a soft landing.
         assert!(jamewi.show(1, Stage::Expanded, layout, 3_000, true, |a, b| a == b));
         let slot = jamewi.slot_state();
         assert!(slot.occupies_horizontal_row());
@@ -2063,15 +2205,12 @@ mod tests {
         assert_eq!(slot.shown_at_us, 3_000);
 
         let expected_x = (janodi_peer.target_width + ISLAND_GAP) * 0.5;
-        let mut prev_unmin_x = 0.0;
-        let mut prev_unmin_y = MINIMIZED_TOP_Y;
         for _ in 0..240 {
             let moving = jamewi.advance(1.0 / 120.0, false);
             let pose = jamewi.pose();
-            assert!(pose.x_offset >= prev_unmin_x - 1e-4 && pose.x_offset <= expected_x + 0.05);
-            assert!(pose.top_y >= prev_unmin_y - 1e-4 && pose.top_y <= SURFACE_TOP + 0.05);
-            prev_unmin_x = pose.x_offset;
-            prev_unmin_y = pose.top_y;
+            // Like its neighbours it lands with a slight rebound, never a bounce.
+            assert!(pose.x_offset >= -1e-4 && pose.x_offset <= expected_x * 1.045);
+            assert!(pose.top_y <= SURFACE_TOP + 2.0);
             if !moving {
                 break;
             }

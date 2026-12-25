@@ -6,11 +6,11 @@ JAMeWi is a Rust media Dynamic Island for Linux Wayland, forked from JANODI and 
 
 ## Install
 
-Download the package for your system from [v1.0.0](https://github.com/RekoSK/JAMeWi/releases/tag/v1.0.0). These builds are for x86-64 Linux on Wayland with layer-shell support.
+Download the package for your system from [v1.1.0](https://github.com/RekoSK/JAMeWi/releases/tag/v1.1.0). These builds are for x86-64 Linux on Wayland with layer-shell support.
 
 On Debian 13, enable [trixie-backports](https://backports.debian.org/Instructions/) for a recent version of `yt-dlp`, then run `sudo apt install ./linux-amd64.deb yt-dlp/trixie-backports`. The package pulls in QuickJS for YouTube captions.
 
-On Arch Linux, run `sudo pacman -U ./jamewi-1.0.0-1-x86_64.pkg.tar.zst`.
+On Arch Linux, run `sudo pacman -U ./jamewi-1.1.0-1-x86_64.pkg.tar.zst`.
 
 You can also extract `linux-x86_64.tar.gz` and run `./jamewi`. The archive uses your system’s GTK 3, gtk-layer-shell, Wayland, curl, FFmpeg and a recent yt-dlp with its JavaScript components and Deno or QuickJS and glibc 2.39 or newer.
 
