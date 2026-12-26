@@ -16,6 +16,8 @@ You can also extract `linux-x86_64.tar.gz` and run `./jamewi`. The archive uses 
 
 Start `jamewi` and play a track in an MPRIS player, or run `jamewi --demo` to try the controls offline.
 
+Titles and lyrics use your installed fonts. If some characters appear as boxes, install a font that covers them. On Arch Linux, use `noto-fonts-cjk` for Chinese, Japanese and Korean, or `noto-fonts` for other scripts.
+
 ## Build and try it
 
 On Arch Linux, the native and build packages are `gtk3`, `gtk-layer-shell`, `wayland`, `pkgconf`, and Rust 1.88 or newer (`cargo`). The required runtime tools are `curl` (online LRCLIB lyrics and remote artwork), `ffmpeg` (embedded local video subtitles and embedded lyrics tags), and `yt-dlp` with `yt-dlp-ejs` and `deno` (YouTube search, track discovery, and timed subtitle retrieval).

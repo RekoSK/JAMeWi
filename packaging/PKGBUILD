@@ -17,7 +17,11 @@ depends=(
   'deno'
 )
 makedepends=('cargo' 'pkgconf')
-optdepends=('mpv: built-in mpv IPC and active subtitle track integration')
+optdepends=(
+  'mpv: built-in mpv IPC and active subtitle track integration'
+  'noto-fonts-cjk: Chinese, Japanese and Korean titles and lyrics'
+  'noto-fonts: other non-Latin scripts'
+)
 options=('!debug')
 
 build() {
