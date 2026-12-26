@@ -2,15 +2,15 @@
 
 **Just Another Media Widget**
 
-JAMeWi is a Rust media Dynamic Island for Linux Wayland, forked from JANODI and sharing ReCircles's theme, frosted glass material, Wayland background blur, and spring choreography. When playback starts over MPRIS (`org.mpris.MediaPlayer2.Player`), a circular icon at the top of the display expands into a compact media pill. It shows the artwork beside the current lyric, subtitle, or track title, with a Material 3 Expressive wavy timer underneath.
+JAMeWi is a Rust media Dynamic Island for Linux Wayland, forked from JANODI and sharing ReCircles's theme, frosted glass material, Wayland background blur, and spring choreography. When playback starts over MPRIS (`org.mpris.MediaPlayer2.Player`), a circular icon at the top of the display expands into a compact media pill. It shows the artwork beside the current lyric, subtitle, or track title, with a progress bar and timer underneath.
 
 ## Install
 
-Download the package for your system from [v1.1.0](https://github.com/RekoSK/JAMeWi/releases/tag/v1.1.0). These builds are for x86-64 Linux on Wayland with layer-shell support.
+Download the package for your system from [v1.2.0](https://github.com/RekoSK/JAMeWi/releases/tag/v1.2.0). These builds are for x86-64 Linux on Wayland with layer-shell support.
 
 On Debian 13, enable [trixie-backports](https://backports.debian.org/Instructions/) for a recent version of `yt-dlp`, then run `sudo apt install ./linux-amd64.deb yt-dlp/trixie-backports`. The package pulls in QuickJS for YouTube captions.
 
-On Arch Linux, run `sudo pacman -U ./jamewi-1.1.0-1-x86_64.pkg.tar.zst`.
+On Arch Linux, run `sudo pacman -U ./jamewi-1.2.0-1-x86_64.pkg.tar.zst`.
 
 You can also extract `linux-x86_64.tar.gz` and run `./jamewi`. The archive uses your system’s GTK 3, gtk-layer-shell, Wayland, curl, FFmpeg and a recent yt-dlp with its JavaScript components and Deno or QuickJS and glibc 2.39 or newer.
 
@@ -35,11 +35,15 @@ You can also try the offline demo from the project root.
 cargo run --locked -- --demo
 ```
 
-Demo mode starts at `0:50/1:30` in an original, silent karaoke sample. The compact pill stays strictly on the lyrics and follows the syllables across verses. Hover to expand and see the track title on top, the smoothly scrolling 3-verse lyrics reel between the progress bar and transport buttons (click the previous or next verse to seek to its start), or drag the progress bar to scrub. The demo works offline. Click **Next track** once from the opening track to play **Paper Boats (Plain Lyrics)**. Scroll over the verses in the expanded Island with your mouse wheel or trackpad.
+Demo mode starts at `0:50/1:30` in an original, silent karaoke sample. The compact pill stays strictly on the lyrics and follows the syllables across verses. Hover to expand and see the track title on top, the smoothly scrolling 3-verse lyrics reel between the progress bar and transport buttons (scroll through the lyrics, or click a verse to seek to its start), or drag the progress bar to scrub. The demo works offline. Click **Next track** once from the opening track to play **Paper Boats (Plain Lyrics)**. Scroll over the verses in the expanded Island with your mouse wheel or trackpad.
 
 ## Lyrics and video captions
 
-When lyrics or captions are available, the compact Dynamic Island pill shows only the lyrics (holding cleanly through vocal pauses without switching back to the song title). Opening the full view shows the track title on top and a 3-verse scrolling lyrics reel (previous, current, and upcoming verse) between the progress bar and transport buttons. Click the previous or upcoming verse to jump playback directly to the start of that verse. A word or syllable with timestamps fills smoothly in the reading direction, and long active lines pan with the highlight. Reduced motion snaps cleanly between verses and uses a discrete highlight. `jamewi status --json` includes the full current line in `caption` while a cue is active.
+When lyrics or captions are available, the compact Dynamic Island pill shows only the lyrics (holding cleanly through vocal pauses without switching back to the song title). Opening the full view shows the track title on top and a 3-verse scrolling lyrics reel (previous, current, and upcoming verse) between the progress bar and transport buttons. Click the previous or upcoming verse to jump playback directly to the start of that verse. Words and syllables with timestamps light up in the reading direction as their letters rise, and held ones swell and glow. The other verses rest out of focus, and three dots count down longer pauses between the lines of a song. Long lines shrink to fit, and lines that are still too long pan with the voice. Reduced motion snaps cleanly between verses and uses a discrete highlight.
+
+Scroll over the lyrics in the full view with a mouse wheel or trackpad to read ahead or back while the music plays on. Click any verse to continue from there. The lyrics follow playback again once the verse being sung is back in the middle, or when the island returns to the compact pill.
+
+`jamewi status --json` includes the full current line in `caption` while a cue is active.
 
 | Playing media | How JAMeWi gets the text |
 | --- | --- |

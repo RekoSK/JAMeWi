@@ -21,10 +21,10 @@ use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use reko_lib::appearance::{lerp_rgb, AppearanceConfig, Palette, Rgb};
 use reko_lib::island_peer::{IslandSlotState, PeerSlot};
 use reko_lib::lens::{self, Glass};
-use reko_lib::snake_progress::{SnakeBar, SnakeWave};
+use reko_lib::silk_progress::SilkBar;
 use reko_lib::wayland_blur::{Blur, RegionScratch};
 
-use crate::captions::{Cue, Timeline};
+use crate::captions::{Cue, Row, Timeline, LINE_LEAD_US};
 use crate::motion::{
     color, lerp, press_scale, rounded_rect, shell_rim, smoothstep, ControlId, CounterRoll, Face, IconPose, Material,
     Motion, TargetLayout, EXPANDED_HEIGHT, EXPANDED_ICON_PAD, EXPANDED_ICON_SIZE,
@@ -78,7 +78,6 @@ const STEPPER_ARROW_SIZE: f64 = 24.0;
 const STEPPER_FONT_SIZE: f64 = 11.5;
 
 const MAX_TICK_DT: f64 = 1.0 / 30.0;
-const LYRIC_ANTICIPATION_US: u64 = 220_000;
 
 pub enum Input {
     Hover(bool),
@@ -142,7 +141,6 @@ struct ProgressDrag {
     track_key: String,
     device: Option<gdk::Device>,
     x: f64,
-    wave: SnakeWave,
 }
 
 #[derive(Clone)]
@@ -220,13 +218,18 @@ impl MediaCardView {
         Some(
             self.captions
                 .as_ref()?
-                .display_focus_index(pos_us, LYRIC_ANTICIPATION_US),
+                .display_focus_index(pos_us, LINE_LEAD_US),
         )
+    }
+
+    /// Row of the lyrics that is sung at a position.
+    fn lyric_row(&self, pos_us: u64) -> Option<usize> {
+        Some(self.captions.as_ref()?.row_at(pos_us, LINE_LEAD_US))
     }
 
     fn focus_caption(&self, pos_us: u64) -> Option<&Cue> {
         let timeline = self.captions.as_ref()?;
-        timeline.get(timeline.display_focus_index(pos_us, LYRIC_ANTICIPATION_US))
+        timeline.get(timeline.display_focus_index(pos_us, LINE_LEAD_US))
     }
 
     fn target_layout(&self) -> TargetLayout {
@@ -345,7 +348,61 @@ pub struct Island {
     pointer_cursor_active: Cell<bool>,
     pending_switch_dir: Cell<i8>,
     progress_drag: RefCell<Option<ProgressDrag>>,
+    live: LiveParts,
     input: Handler,
+}
+
+/// What keeps changing while the island itself rests: the lyrics and the progress bar.
+#[derive(Default)]
+struct LiveParts {
+    /// Frames left to paint after the sung line, or the rows, came to rest.
+    line: Cell<u8>,
+    rows: Cell<u8>,
+}
+
+impl LiveParts {
+    /// Follow one frame of `motion`. Call it for every frame, painted or not.
+    fn follow(&self, motion: &Motion<MediaCardView>, now: Instant) {
+        let keep = |cell: &Cell<u8>, moving: bool| {
+            cell.set(if moving { 2 } else { cell.get().saturating_sub(1) });
+        };
+        let busy = motion.faces.last().is_some_and(|face| {
+            face.card.captions.as_ref().is_some_and(|timeline| {
+                let pos = face.card.position_us(now);
+                face.card.playing && karaoke::busy(timeline, pos, timeline.row_at(pos, LINE_LEAD_US))
+            })
+        });
+        keep(&self.line, busy);
+        keep(&self.rows, motion.lyrics_moving());
+    }
+
+    /// The areas to paint, in logical units, or `None` when more than these changed.
+    fn areas(&self, motion: &Motion<MediaCardView>, center_x: f64, palette: &Palette, material: Material) -> Option<[Option<Rect>; 2]> {
+        let pose = motion.pose();
+        let open = motion.expand_blend();
+        let at_rest = motion.is_quiet()
+            && motion.lift() == 0.0
+            && pose.pop_scale == 1.0
+            && (open == 0.0 || open == 1.0)
+            && matches!(motion.stage_goal(), Some(Stage::Compact | Stage::Expanded));
+        let face = motion.faces.last().filter(|_| at_rest)?;
+        let left = center_x + pose.x_offset - pose.width * 0.5;
+        let (row, right_edge) = progress_row(motion, &face.card.metrics, pose.width);
+        let bar = progress_bar(Rect { x: left + row.x, y: pose.top_y + row.y, ..row }, open, palette, material, 1.0);
+        let (x, y, w, h) = bar.bounds();
+        let bar = Rect { x, y, w, h };
+        let lyrics = (face.card.captions.is_some() && (self.line.get() > 0 || self.rows.get() > 0)).then(|| {
+            if open == 0.0 {
+                return karaoke::compact_area(pill_lyric_rect(left + row.x, pose.top_y, right_edge - row.x));
+            }
+            let mut reel = lyrics_reel_rect(pose.width, nav_row_y(pose.height));
+            reel.x += left;
+            reel.y += pose.top_y;
+            let following = self.rows.get() == 0 && motion.reel_lyrics(0).2 == 0.0;
+            if following { karaoke::reel_band(reel) } else { reel }
+        });
+        Some([Some(bar), lyrics])
+    }
 }
 
 impl Island {
@@ -423,6 +480,7 @@ impl Island {
             pointer_cursor_active: Cell::new(false),
             pending_switch_dir: Cell::new(0),
             progress_drag: RefCell::new(None),
+            live: LiveParts::default(),
             input,
         });
 
@@ -548,12 +606,16 @@ impl Island {
             let mut motion = self.motion.borrow_mut();
             let previous = motion.faces.last().map(|face| &face.card);
             let card = self.build_card_view(np, stack_pos, previous);
+            let previous_lyrics = previous.and_then(|before| before.captions.clone());
             let prog = card.live_progress(now);
-            let live_cue = card.focus_caption_index(card.position_us(now));
+            let live_row = card.lyric_row(card.position_us(now));
             let is_playing = card.playing;
             let counter_label = card.counter_label();
             let layout = card.target_layout();
             let now_us = glib::monotonic_time().max(0) as u64;
+            if previous_lyrics.is_some_and(|before| !continues(&before, card.captions.as_deref())) {
+                motion.end_browse(animate);
+            }
             let mut moving = motion.show_with_dir(
                 card,
                 desk.stage(),
@@ -563,10 +625,10 @@ impl Island {
                 switch_dir,
                 MediaCardView::same_track,
             );
-            motion.update_progress_target(prog, animate);
-            moving |=
-                motion.update_lyric_target(live_cue, animate && desk.stage() != Stage::Minimized);
             moving |= motion.set_playing(is_playing, animate);
+            motion.update_progress_target(prog, animate, self.flags.get().high_contrast);
+            moving |=
+                motion.update_lyric_target(live_row, animate && desk.stage() != Stage::Minimized);
             moving |= motion.update_counter_label(counter_label, switch_dir, animate);
             moving
         } else {
@@ -605,15 +667,15 @@ impl Island {
             let changed = active
                 .card
                 .sync_live_clock(now, panel_w, max_verse_w, &font);
-            let live_cue = active
-                .card
-                .focus_caption_index(active.card.position_us(now));
+            let live_prog = active.card.live_progress(now);
+            let live_row = active.card.lyric_row(active.card.position_us(now));
             let redraw = changed || active.card.captions.is_some();
             let updated_layout = changed.then(|| active.card.target_layout());
             if let Some(layout) = updated_layout {
                 let _ = motion.update_layout(layout, false);
             }
-            motion.snap_lyric_scroll(live_cue);
+            motion.update_progress_target(live_prog, false, false);
+            motion.snap_lyric_scroll(live_row, 0.25);
             let (open_goal, bridge_top, pose) = (
                 motion.is_open_goal(),
                 motion.stage_goal() == Some(Stage::Expanded),
@@ -657,6 +719,7 @@ impl Island {
                 | ControlId::Progress
                 | ControlId::LyricPrev
                 | ControlId::LyricNext
+                | ControlId::LyricHere
                 | ControlId::TrackPrev
                 | ControlId::TrackNext,
             ) => true,
@@ -690,6 +753,7 @@ impl Island {
                 Some(ControlId::Progress) => "Seek in track",
                 Some(ControlId::LyricPrev) => "Jump to previous lyric",
                 Some(ControlId::LyricNext) => "Jump to next lyric",
+                Some(ControlId::LyricHere) => "Jump to this lyric",
                 Some(ControlId::TrackPrev) => "Newer soundtrack",
                 Some(ControlId::TrackNext) => "Older soundtrack",
                 Some(ControlId::Shell) if motion.stage_goal() == Some(Stage::Minimized) => {
@@ -791,7 +855,7 @@ impl Island {
             displayed_cue_index: np
                 .captions
                 .as_ref()
-                .map(|t| t.display_focus_index(pos_us, LYRIC_ANTICIPATION_US)),
+                .map(|t| t.display_focus_index(pos_us, LINE_LEAD_US)),
             timer_text,
             metrics: default_media_metrics(),
         };
@@ -881,10 +945,7 @@ impl Island {
                 pose.height + 44.0,
             )
         };
-        let low = |v: f64| (v * scale).floor().max(1.0) as i32 - 1;
-        let high = |v: f64, end: i32| ((v * scale).ceil() as i32 + 1).min(end);
-        let (x0, y0, x1, y1) = (low(x), low(y), high(x + w, alloc_w), high(y + h, alloc_h));
-        (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+        widget_rect(Rect { x, y, w, h }, scale, alloc_w, alloc_h)
     }
 
     fn clear_drawn_rect(&self) {
@@ -919,6 +980,27 @@ impl Island {
             self.canvas
                 .queue_draw_area(dirty.0, dirty.1, dirty.2 - dirty.0, dirty.3 - dirty.1);
         }
+    }
+
+    /// Queue the lyrics and the progress bar alone, if nothing else changed.
+    fn queue_live_draw(&self) -> bool {
+        let (alloc_w, alloc_h) = (self.canvas.allocated_width(), self.canvas.allocated_height());
+        let scale = self.eff_scale.get();
+        let motion = self.motion.borrow();
+        let flags = self.flags.get();
+        let material = Material {
+            translucency: flags.translucency,
+            compositor_blur: flags.blur_enabled,
+            high_contrast: flags.high_contrast,
+        };
+        let center_x = f64::from(alloc_w) / scale * 0.5;
+        let Some(areas) = self.live.areas(&motion, center_x, &self.palette.get(), material) else {
+            return false;
+        };
+        for (x0, y0, x1, y1) in areas.into_iter().flatten().filter_map(|r| widget_rect(r, scale, alloc_w, alloc_h)) {
+            self.canvas.queue_draw_area(x0, y0, x1 - x0, y1 - y0);
+        }
+        true
     }
 
     fn hide_island_at_rest(&self) {
@@ -961,16 +1043,21 @@ impl Island {
                     .and_then(|timings| timings.refresh_interval())
                     .map_or(0, |interval| interval.get() as i64);
                 let dt = tick_dt(&previous, now, started, mapped_at_start, refresh_us);
-                let animate_flag = island.flags.get().animate;
+                let AppearanceFlags {
+                    animate: animate_flag,
+                    high_contrast,
+                    ..
+                } = island.flags.get();
 
                 let mut clock_changed = false;
+                let not_dragging = island.progress_drag.borrow().is_none();
                 let mut still_moving = {
                     let tick_now = Instant::now();
                     let panel_w = island.panel_width.get();
                     let max_verse_w = island.dual_logical_width.get();
                     let font = island.font_family.borrow();
                     let mut motion = island.motion.borrow_mut();
-                    let (live_prog, live_cue, updated_layout) =
+                    let (live_prog, live_row, updated_layout) =
                         if let Some(active) = motion.faces.last_mut() {
                             clock_changed =
                                 active
@@ -979,19 +1066,23 @@ impl Island {
                             let pos_us = active.card.position_us(tick_now);
                             (
                                 active.card.live_progress(tick_now),
-                                active.card.focus_caption_index(pos_us),
+                                active.card.lyric_row(pos_us),
                                 clock_changed.then(|| active.card.target_layout()),
                             )
                         } else {
                             (None, None, None)
                         };
-                    let not_dragging = island.progress_drag.borrow().is_none();
                     if let Some(layout) = updated_layout {
                         let _ = motion.update_layout(layout, animate_flag);
                     }
-                    motion.update_progress_target(live_prog, animate_flag);
-                    let _ = motion.update_lyric_target(live_cue, animate_flag && not_dragging);
-                    motion.advance(dt, animate_flag && not_dragging)
+                    motion.update_progress_target(live_prog, animate_flag, high_contrast);
+                    let _ = motion.update_lyric_target(live_row, animate_flag && not_dragging);
+                    let moving = motion.advance(dt, animate_flag && not_dragging);
+                    island.live.follow(&motion, tick_now);
+                    // The clock and the lyrics go on even when nothing is on its way right now.
+                    let listening = motion.stage_goal().is_some_and(|s| s != Stage::Minimized)
+                        && motion.faces.last().is_some_and(|face| face.card.playing);
+                    moving || (animate_flag && listening)
                 };
                 if clock_changed {
                     let ctrl = island.motion.borrow().hovered_control();
@@ -1008,11 +1099,13 @@ impl Island {
                     island.set_pointer_inside(inside);
                     let hit = island.hit_control(pos);
                     island.sync_cursor(island.is_clickable(hit));
-                    still_moving |=
+                    let hover_changed =
                         island
                             .motion
                             .borrow_mut()
                             .set_hovered(inside, hit, animate_flag);
+                    still_moving |= hover_changed;
+                    clock_changed |= hover_changed;
                 }
 
                 let (hidden_at_rest, open_goal, bridge_top, pose) = {
@@ -1030,7 +1123,9 @@ impl Island {
                     return glib::ControlFlow::Break;
                 }
                 island.update_input_shape(open_goal, bridge_top, pose);
-                island.queue_island_draw();
+                if clock_changed || !not_dragging || !island.queue_live_draw() {
+                    island.queue_island_draw();
+                }
                 if still_moving {
                     glib::ControlFlow::Continue
                 } else {
@@ -1130,19 +1225,16 @@ impl Island {
                     && motion.expanded_controls_alpha() > 0.50
                     && nav_y - EXPANDED_HEADER_BOTTOM_Y >= karaoke::REEL_HEIGHT
                 {
-                    if let Some(timeline) = &active.card.captions {
-                        let reel = lyrics_reel_rect(pose.width, nav_y);
-                        let (prev_lyric, next_lyric) = lyric_neighbor_rects(reel);
-                        let focus_idx = timeline.display_focus_index(
-                            active.card.position_us(Instant::now()),
-                            LYRIC_ANTICIPATION_US,
-                        );
-                        if focus_idx > 0 && prev_lyric.contains(lx, ly, 0.0) {
-                            return Some(ControlId::LyricPrev);
-                        }
-                        if focus_idx + 1 < timeline.len() && next_lyric.contains(lx, ly, 0.0) {
-                            return Some(ControlId::LyricNext);
-                        }
+                    let reel = lyrics_reel_rect(pose.width, nav_y);
+                    let hit = [ControlId::LyricPrev, ControlId::LyricHere, ControlId::LyricNext]
+                        .into_iter()
+                        .find(|&ctrl| {
+                            let offset = lyric_offset(ctrl).unwrap_or(0) as f64;
+                            karaoke::reel_row(reel, offset).contains(lx, ly, 0.0)
+                                && lyric_target(&motion, &active.card, ctrl).is_some()
+                        });
+                    if hit.is_some() {
+                        return hit;
                     }
                 }
                 let stepper_w_eff = active
@@ -1250,11 +1342,14 @@ impl Island {
                 (self.input)(Input::Command(MediaCommand::Next));
             }
             ControlId::Captions => (self.input)(Input::CycleCaptions),
-            ControlId::LyricPrev | ControlId::LyricNext => {
-                let delta: isize = if ctrl == ControlId::LyricPrev { -1 } else { 1 };
+            ControlId::LyricPrev | ControlId::LyricHere | ControlId::LyricNext => {
                 let animate = self.flags.get().animate;
                 let (seek, lyric_moving) = {
                     let mut motion = self.motion.borrow_mut();
+                    let row = motion
+                        .faces
+                        .last()
+                        .and_then(|face| lyric_target(&motion, &face.card, ctrl));
                     let target = motion.faces.last_mut().and_then(|face| {
                         let card = &mut face.card;
                         if !card.can_seek {
@@ -1263,11 +1358,11 @@ impl Island {
                         let length = card.length_us.filter(|&l| l > 0)?;
                         let timeline = card.captions.as_ref()?.clone();
                         let now = Instant::now();
-                        let current_idx = timeline
-                            .display_focus_index(card.position_us(now), LYRIC_ANTICIPATION_US);
-                        let target_idx = current_idx.checked_add_signed(delta)?;
-                        let target_cue = timeline.get(target_idx)?;
-                        let position_us = target_cue.start_us.min(length);
+                        let row = row?;
+                        let Row::Cue(cue) = *timeline.rows().get(row)? else {
+                            return None;
+                        };
+                        let position_us = timeline.get(cue)?.start_us.min(length);
                         card.base_position_us = position_us;
                         card.position_anchor = now;
                         card.sync_live_clock(
@@ -1282,16 +1377,21 @@ impl Island {
                                 track_key: card.track_key.clone(),
                                 position_us,
                             },
-                            target_idx,
+                            row,
                             progress,
                             card.target_layout(),
                         ))
                     });
-                    if let Some((seek, target_idx, progress, layout)) = target {
+                    if let Some((seek, row, progress, layout)) = target {
+                        motion.end_browse(animate);
                         let layout_moving = motion.update_layout(layout, animate);
-                        motion.update_progress_target(Some(progress), animate);
+                        motion.update_progress_target(
+                            Some(progress),
+                            animate,
+                            self.flags.get().high_contrast,
+                        );
                         let moving =
-                            motion.update_lyric_target(Some(target_idx), animate) || layout_moving;
+                            motion.update_lyric_target(Some(row), animate) || layout_moving;
                         (Some(seek), moving || animate)
                     } else {
                         (None, false)
@@ -1376,19 +1476,12 @@ impl Island {
         }
     }
 
-    fn scroll_plain_lyrics(&self, position: (f64, f64), delta: f64) -> bool {
-        let motion = self.motion.borrow();
+    /// The lyrics area of the open player in the island's own coordinates, when a position from
+    /// an event is inside it.
+    fn lyrics_under(&self, motion: &Motion<MediaCardView>, position: (f64, f64)) -> Option<Rect> {
         if motion.stage_goal() != Some(Stage::Expanded) || motion.expanded_controls_alpha() < 0.5 {
-            return false;
+            return None;
         }
-        let Some(lyrics) = motion
-            .faces
-            .last()
-            .and_then(|face| face.card.plain_lyrics.as_ref())
-        else {
-            return false;
-        };
-
         let pose = motion.pose();
         let (width, height) = motion.unscaled_size();
         let (x, y) = self.shell_local_coords(position, pose.x_offset, pose.width, pose.top_y);
@@ -1396,10 +1489,60 @@ impl Island {
         let y = (y - pose.height * 0.5) / pose.pop_scale + height * 0.5;
         let mut reel = lyrics_reel_rect(width, nav_row_y(height));
         reel.y += (1.0 - motion.expanded_controls_alpha()) * 5.0;
-        if !reel.contains(x, y, 0.0) {
-            return false;
-        }
+        reel.contains(x, y, 0.0).then_some(reel)
+    }
 
+    /// Scroll through timed lyrics by hand. They follow playback again once the sung line is back
+    /// in the middle, or when the player closes.
+    fn scroll_timed_lyrics(self: &Rc<Self>, position: (f64, f64), dy: f64, touchpad: bool) -> bool {
+        let animate = self.flags.get().animate;
+        let moved = {
+            let mut motion = self.motion.borrow_mut();
+            if self.lyrics_under(&motion, position).is_none() {
+                return false;
+            }
+            let Some(rows) = motion.faces.last().and_then(|f| Some(f.card.captions.as_ref()?.rows().len())) else {
+                return false;
+            };
+            let delta = if touchpad {
+                // The text stays under the fingers. GTK counts touchpads in steps of ten pixels.
+                dy * 10.0 / (karaoke::REEL_ROW_PITCH * self.eff_scale.get())
+            } else if dy.abs() < 0.5 {
+                // Part of a notch, from a wheel that turns freely.
+                dy
+            } else {
+                // Compositors send between 1 and 1.5 for a notch.
+                dy.signum() * (dy.abs() / 1.5).round().max(1.0)
+            };
+            motion.browse_lyrics(delta, rows, animate)
+        };
+        if let Some(pos) = self.pointer_pos.get() {
+            // Another line may be under the pointer now.
+            let (inside, hit) = (self.pos_inside_pose(pos), self.hit_control(pos));
+            self.sync_cursor(self.is_clickable(hit));
+            self.motion.borrow_mut().set_hovered(inside, hit, animate);
+            self.sync_accessible_description(hit);
+        }
+        if animate {
+            self.sync_surface_and_redraw(true);
+        } else if moved {
+            self.queue_island_draw();
+        }
+        true
+    }
+
+    fn scroll_plain_lyrics(&self, position: (f64, f64), delta: f64) -> bool {
+        let motion = self.motion.borrow();
+        let Some(reel) = self.lyrics_under(&motion, position) else {
+            return false;
+        };
+        let Some(lyrics) = motion
+            .faces
+            .last()
+            .and_then(|face| face.card.plain_lyrics.as_ref())
+        else {
+            return false;
+        };
         if lyrics.scroll(&self.font_family.borrow(), reel, delta) {
             self.queue_island_draw();
         }
@@ -1546,7 +1689,10 @@ impl Island {
                 {
                     return glib::Propagation::Stop;
                 }
-                if dy != 0.0 && island.scroll_plain_lyrics(event.position(), dy) {
+                if dy != 0.0
+                    && (island.scroll_timed_lyrics(event.position(), dy, touchpad)
+                        || island.scroll_plain_lyrics(event.position(), dy))
+                {
                     return glib::Propagation::Stop;
                 }
             }
@@ -1592,22 +1738,12 @@ impl Island {
                 if hit == Some(ControlId::Progress) {
                     let mut motion = island.motion.borrow_mut();
                     if let Some(face) = motion.faces.last() {
-                        let card = &face.card;
-                        let (bar, _) =
-                            progress_row(&motion, &card.metrics, motion.unscaled_size().0);
-                        let wave = SnakeWave::new(
-                            motion.expand_blend(),
-                            motion.play_blend(),
-                            motion.display_progress(card.live_progress(Instant::now())),
-                            bar.w,
-                        );
                         // GDK's implicit button grab keeps delivering motion and release
                         // to the canvas when the pointer leaves the island.
                         island.progress_drag.replace(Some(ProgressDrag {
-                            track_key: card.track_key.clone(),
+                            track_key: face.card.track_key.clone(),
                             device: event.source_device().or_else(|| event.device()),
                             x: pos.0,
-                            wave,
                         }));
                         motion.set_pressed(None, island.flags.get().animate);
                     }
@@ -1661,11 +1797,12 @@ impl Island {
                                 island.dual_logical_width.get(),
                                 &island.font_family.borrow(),
                             );
-                            let live_cue = card.focus_caption_index(position_us);
+                            let live_row = card.lyric_row(position_us);
                             let layout = card.target_layout();
                             let _ = motion.update_layout(layout, island.flags.get().animate);
-                            motion.update_progress_target(Some(progress), false);
-                            motion.snap_lyric_scroll(live_cue);
+                            motion.drop_progress(progress);
+                            motion.end_browse(false);
+                            motion.snap_lyric_scroll(live_row, 0.0);
                             Some(Input::Seek {
                                 track_key: drag.track_key,
                                 position_us,
@@ -1762,10 +1899,9 @@ impl Island {
 
         let motion = self.motion.borrow();
         let drag = self.progress_drag.borrow();
-        let scrub = drag.as_ref().and_then(|drag| {
-            self.drag_progress(&motion, drag)
-                .map(|progress| (progress, drag.wave))
-        });
+        let scrub = drag
+            .as_ref()
+            .and_then(|drag| self.drag_progress(&motion, drag));
         let pose = motion.pose();
         let surface_w = canvas.allocated_width().max(1);
         let scale = self.eff_scale.get();
@@ -1828,8 +1964,8 @@ struct Frame<'a> {
     motion: &'a Motion<MediaCardView>,
     now: Instant,
     animate: bool,
-    /// Progress and wave while the pointer holds the progress bar.
-    scrub: Option<(f64, SnakeWave)>,
+    /// Progress while the pointer holds the progress bar, whose ribbons then stand still.
+    scrub: Option<f64>,
     palette: &'a Palette,
     material: Material,
     font: &'a str,
@@ -2486,21 +2622,40 @@ fn lyrics_reel_rect(shell_w: f64, nav_y: f64) -> Rect {
     }
 }
 
-fn lyric_neighbor_rects(reel: Rect) -> (Rect, Rect) {
-    let cy = reel.y + reel.h * 0.5;
-    let prev = Rect {
-        x: reel.x,
-        y: cy - karaoke::REEL_ROW_PITCH - karaoke::REEL_ROW_HIT_H * 0.5,
-        w: reel.w,
-        h: karaoke::REEL_ROW_HIT_H,
+/// Rows from the middle at which a lyric control sits.
+fn lyric_offset(ctrl: ControlId) -> Option<isize> {
+    match ctrl {
+        ControlId::LyricPrev => Some(-1),
+        ControlId::LyricHere => Some(0),
+        ControlId::LyricNext => Some(1),
+        _ => None,
+    }
+}
+
+/// The row a lyric control jumps to. A pause has nothing to jump to, and the line in the middle
+/// only does while the reader has scrolled to it.
+fn lyric_target(motion: &Motion<MediaCardView>, card: &MediaCardView, ctrl: ControlId) -> Option<usize> {
+    let offset = lyric_offset(ctrl)?;
+    let timeline = card.captions.as_ref()?;
+    let browsed = motion.browsed_row();
+    if offset == 0 && browsed.is_none() {
+        return None;
+    }
+    let middle = match browsed {
+        Some(row) => row,
+        None => card.lyric_row(card.position_us(Instant::now()))?,
     };
-    let next = Rect {
-        x: reel.x,
-        y: cy + karaoke::REEL_ROW_PITCH - karaoke::REEL_ROW_HIT_H * 0.5,
-        w: reel.w,
-        h: karaoke::REEL_ROW_HIT_H,
-    };
-    (prev, next)
+    let row = middle.checked_add_signed(offset)?;
+    matches!(timeline.rows().get(row), Some(Row::Cue(_))).then_some(row)
+}
+
+/// Whether new lyrics are the old ones, perhaps with more lines, as in a live stream.
+fn continues(before: &Rc<Timeline>, after: Option<&Timeline>) -> bool {
+    after.is_some_and(|after| {
+        std::ptr::eq(Rc::as_ptr(before), after)
+            || (after.len() >= before.len()
+                && before.get(0).map(|c| (c.start_us, &c.text)) == after.get(0).map(|c| (c.start_us, &c.text)))
+    })
 }
 
 fn default_media_metrics() -> MediaMetrics {
@@ -2585,7 +2740,7 @@ fn measure_media_card(
         let (compact_title_tw, _) = compact_title_layout.pixel_size();
 
         // Measure against both the live timer and its `'8'`-masked template so fonts without
-        // OpenType `tnum` tables never truncate wider digits (`0:48/1:30`) or jitter snake width.
+        // OpenType `tnum` tables never truncate wider digits (`0:48/1:30`) or jitter the width of the progress bar.
         let masked_timer = if let Some(length) = card.length_us.filter(|&l| l > 0) {
             timer_width_template(&format_song_timer(length, Some(length)))
         } else {
@@ -2633,7 +2788,7 @@ fn measure_media_card(
         let min_timer_pill = COMPACT_RIGHT_X + 94.0 + 8.0 + compact_timer_w + COMPACT_RIGHT_PAD;
         let pill_width = if let Some(verse) = full_verse_text {
             let lyric_layout =
-                make_layout(cr, font_family, COMPACT_TITLE_SIZE, Weight::Semibold, verse);
+                make_layout(cr, font_family, karaoke::COMPACT_SIZE, Weight::Semibold, verse);
             lyric_layout.set_single_paragraph_mode(true);
             let (lyric_tw, _) = lyric_layout.pixel_size();
             let natural_lyric_pill = COMPACT_RIGHT_X
@@ -2681,7 +2836,7 @@ fn measure_media_card(
             let reel_layout = make_layout(
                 cr,
                 font_family,
-                karaoke::REEL_ACTIVE_SIZE,
+                karaoke::REEL_MIN_SIZE,
                 Weight::Semibold,
                 verse,
             );
@@ -2777,6 +2932,46 @@ fn progress_row(motion: &Motion<MediaCardView>, m: &MediaMetrics, shell_w: f64) 
     (bar, bar.x + right_w)
 }
 
+/// Width for text in the lyrics of the open player, once it rests.
+fn reel_text_w(m: &MediaMetrics) -> f64 {
+    (m.expanded_width - (LYRICS_REEL_SIDE_PAD + karaoke::REEL_PAD_X) * 2.0).max(24.0)
+}
+
+/// Text area of the lyric in the pill.
+fn pill_lyric_rect(x: f64, top: f64, w: f64) -> Rect {
+    Rect { x, y: top + 7.5, w, h: 18.5 }
+}
+
+/// Widget pixels that cover an area given in logical units.
+fn widget_rect(area: Rect, scale: f64, alloc_w: i32, alloc_h: i32) -> Option<(i32, i32, i32, i32)> {
+    let low = |v: f64| (v * scale).floor().max(1.0) as i32 - 1;
+    let high = |v: f64, end: i32| ((v * scale).ceil() as i32 + 1).min(end);
+    let (x0, y0) = (low(area.x), low(area.y));
+    let (x1, y1) = (high(area.x + area.w, alloc_w), high(area.y + area.h, alloc_h));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// The silk bar of a row from [`progress_row`], at an expansion from 0 to 1.
+fn progress_bar(
+    row: Rect,
+    expansion: f64,
+    palette: &Palette,
+    material: Material,
+    opacity: f64,
+) -> SilkBar {
+    SilkBar {
+        x: row.x,
+        center_y: row.y,
+        width: row.w,
+        height: lerp(5.0, 6.0, expansion),
+        accent: palette.accent_action,
+        accent_opacity: 0.94,
+        track: palette.divider,
+        track_opacity: if material.high_contrast { 0.34 } else { 0.16 },
+        opacity,
+    }
+}
+
 fn progress_position(progress: f64, length_us: u64) -> u64 {
     (progress * length_us as f64).round() as u64
 }
@@ -2792,7 +2987,7 @@ fn draw_media_face(
     unscaled_shell_h: f64,
     now: Instant,
     animate_wave: bool,
-    scrub: Option<(f64, SnakeWave)>,
+    scrub: Option<f64>,
     motion: &Motion<MediaCardView>,
     palette: &Palette,
     material: Material,
@@ -2834,7 +3029,7 @@ fn draw_media_face(
     )?;
 
     // 2. Right side: Lyrics-only in Compact pill (when available) transitioning smoothly to
-    //    Song Title on top in Expanded Full View, plus Material 3 Expressive Wavy "Snake" Timer.
+    //    Song Title on top in Expanded Full View, plus the progress bar and timer.
     let right_alpha = alpha * motion.right_content_alpha(m.pill_width, m.expanded_width);
     if right_alpha <= 0.005 {
         cr.restore()?;
@@ -2862,47 +3057,50 @@ fn draw_media_face(
     };
     let scrub_position = scrub
         .zip(card.length_us)
-        .map(|((progress, _), length)| progress_position(progress, length));
+        .map(|(progress, length)| progress_position(progress, length));
     let position = scrub_position.unwrap_or_else(|| card.position_us(now));
     let lyric_frame = card.captions.as_ref().map(|timeline| {
-        let focus_idx = timeline.display_focus_index(position, LYRIC_ANTICIPATION_US);
-        let scroll_pos = if !is_primary_face {
-            face.frozen_lyric_scroll.unwrap_or(focus_idx as f64)
-        } else if scrub_position.is_some() {
-            focus_idx as f64
-        } else {
-            motion.lyric_scroll(focus_idx)
+        let playing = timeline.row_at(position, LINE_LEAD_US);
+        let view = |(scroll, trail, browse): (f64, f64, f64)| karaoke::View {
+            timeline,
+            font: font_family,
+            pos_us: position,
+            playing,
+            scroll,
+            trail,
+            browse,
+            palette,
+            animate: animate_wave,
+            high_contrast: material.high_contrast,
         };
-        (timeline, focus_idx, scroll_pos)
+        let still = if is_primary_face {
+            scrub_position.map(|_| playing as f64)
+        } else {
+            Some(face.frozen_lyric_scroll.unwrap_or(playing as f64))
+        };
+        match still {
+            Some(row) => (view((row, row, 0.0)), view((row, row, 0.0))),
+            None => {
+                let (scroll, trail) = motion.pill_lyrics(playing);
+                (view((scroll, trail, 0.0)), view(motion.reel_lyrics(playing)))
+            }
+        }
     });
 
-    if let Some((timeline, focus_idx, scroll_pos)) = lyric_frame {
+    if let Some((pill_view, _)) = &lyric_frame {
+        if is_primary_face && motion.is_quiet() && !motion.lyrics_moving() {
+            let scale = raster_device_scale(cr).0;
+            karaoke::prepare_next(pill_view.timeline, pill_view.playing, font_family, scale, reel_text_w(m));
+        }
         // Compact Dynamic Island view: strictly lyrics only (stopping cleanly before any
         // top-right `1/2` state badge), fading smoothly out as Full View opens.
         let compact_exit = smoothstep(0.0, 0.45, t);
         let compact_lyric_alpha = right_alpha * (1.0 - compact_exit);
         if compact_lyric_alpha > 0.004 {
             let live_compact_right_w = (right_edge - bar.x - live_badge_reserve).max(1.0);
-            let lyric_rect = Rect {
-                x: right_x,
-                y: base_top + 7.5 + compact_exit * 6.0,
-                w: live_compact_right_w,
-                h: 18.5,
-            };
-            karaoke::draw_compact(
-                cr,
-                font_family,
-                timeline,
-                focus_idx,
-                scroll_pos,
-                position,
-                lyric_rect,
-                m.compact_right_w,
-                palette,
-                compact_lyric_alpha,
-                animate_wave,
-                material.high_contrast,
-            )?;
+            let lyric_rect =
+                pill_lyric_rect(right_x, base_top + compact_exit * 6.0, live_compact_right_w);
+            karaoke::draw_compact(cr, pill_view, lyric_rect, compact_lyric_alpha)?;
         }
 
         // Expanded Full View header: always show the song title on top.
@@ -2957,7 +3155,7 @@ fn draw_media_face(
         )?;
     }
 
-    // Second row: Material 3 Expressive Wavy "Snake" Progress Bar + tabular-nums Timestamp.
+    // Second row: silk progress bar + tabular-nums timestamp.
     let scrub_timer = scrub_position.map(|pos| format_song_timer(pos, card.length_us));
 
     let timer_color = lerp_rgb(palette.text_suggestion, palette.text_primary, 0.38);
@@ -2996,37 +3194,25 @@ fn draw_media_face(
     } else {
         0.0
     };
-    let phase = if animate_wave {
-        motion.wave_phase()
-    } else {
-        0.0
-    };
-    let prog = if is_primary_face {
+    let silk = motion.progress_silk(card.live_progress(now));
+    let held = if is_primary_face {
         scrub
-            .map(|(progress, _)| progress)
-            .or_else(|| motion.display_progress(card.live_progress(now)))
     } else {
-        face.frozen_progress.or_else(|| card.live_progress(now))
+        face.frozen_progress
     };
-    let wave = scrub.map_or_else(
-        || SnakeWave::new(t, play_blend, prog, bar.w),
-        |(_, wave)| wave,
-    );
-
-    SnakeBar {
-        x: shell_left + bar.x,
-        center_y: base_top + bar.y,
-        width: bar.w,
-        progress: prog,
-        expansion: t,
-        wave,
-        phase,
-        accent,
-        track: palette.divider,
-        high_contrast: material.high_contrast,
-        opacity: right_alpha,
-    }
-    .draw(cr)?;
+    let silk = held.map_or(silk, |progress| silk.showing(progress));
+    progress_bar(
+        Rect {
+            x: shell_left + bar.x,
+            y: base_top + bar.y,
+            ..bar
+        },
+        t,
+        palette,
+        material,
+        right_alpha,
+    )
+    .draw(cr, &silk)?;
 
     // 3. Expanded Full View per-track content: 3-verse scrolling lyrics reel (between progress bar
     //    and transport controls when lyrics are available) and bottom media transport bar
@@ -3042,40 +3228,14 @@ fn draw_media_face(
             let mut reel = lyrics_reel_rect(unscaled_shell_w, nav_y);
             reel.x += shell_left;
             reel.y += base_top + reel_dy;
-            if let Some((timeline, focus_idx, scroll_pos)) = lyric_frame {
-                let interaction = karaoke::ReelInteraction {
-                    can_seek: card.can_seek && card.length_us.is_some_and(|l| l > 0),
-                    prev_hover: if is_primary_face {
-                        motion.control_focus(ControlId::LyricPrev)
-                    } else {
-                        0.0
-                    },
-                    prev_press: if is_primary_face { motion.press_depth(ControlId::LyricPrev) } else { 0.0 },
-                    next_hover: if is_primary_face {
-                        motion.control_focus(ControlId::LyricNext)
-                    } else {
-                        0.0
-                    },
-                    next_press: if is_primary_face { motion.press_depth(ControlId::LyricNext) } else { 0.0 },
-                };
-                let target_reel_text_w = (m.expanded_width
-                    - (LYRICS_REEL_SIDE_PAD + karaoke::REEL_PAD_X) * 2.0)
-                    .max(24.0);
-                karaoke::draw_reel(
-                    cr,
-                    font_family,
-                    timeline,
-                    focus_idx,
-                    scroll_pos,
-                    position,
-                    reel,
-                    target_reel_text_w,
-                    interaction,
-                    palette,
-                    reel_alpha,
-                    animate_wave,
-                    material.high_contrast,
-                )?;
+            if let Some((_, reel_view)) = &lyric_frame {
+                let mut touch = karaoke::ReelTouch::default();
+                if is_primary_face {
+                    let rows = [ControlId::LyricPrev, ControlId::LyricHere, ControlId::LyricNext];
+                    touch.hover = rows.map(|id| motion.control_focus(id));
+                    touch.press = rows.map(|id| motion.press_depth(id));
+                }
+                karaoke::draw_reel(cr, reel_view, reel, reel_text_w(m), touch, reel_alpha)?;
             } else if let Some(lyrics) = &card.plain_lyrics {
                 lyrics.draw(cr, font_family, reel, palette, reel_alpha)?;
             }
@@ -3675,7 +3835,8 @@ fn draw_media_icon_plate(
             } else {
                 cr.set_source_pixbuf(image, -iw * 0.5, -ih * 0.5);
             }
-            cr.source().set_filter(cairo::Filter::Best);
+            // The best filter alone takes longer than the rest of a frame.
+            cr.source().set_filter(cairo::Filter::Good);
             if alpha >= 0.996 {
                 cr.paint()?;
             } else {
@@ -4397,7 +4558,7 @@ mod tests {
             uh,
             Instant::now(),
             true,
-            Some((0.72, SnakeWave::new(0.0, 1.0, Some(0.50), 128.0))),
+            Some(0.72),
             &motion,
             &palette,
             material,
@@ -4501,7 +4662,7 @@ mod tests {
         // Expanded geometry places the 3-verse lyrics reel cleanly between progress row and nav row.
         let nav_y = nav_row_y(card.metrics.expanded_height);
         let reel = lyrics_reel_rect(card.metrics.expanded_width, nav_y);
-        let (prev_r, next_r) = lyric_neighbor_rects(reel);
+        let (prev_r, next_r) = (karaoke::reel_row(reel, -1.0), karaoke::reel_row(reel, 1.0));
         assert!(reel.y > EXPANDED_HEADER_BOTTOM_Y);
         assert!(reel.y + reel.h < nav_y);
         assert!(prev_r.y + prev_r.h < next_r.y);
@@ -4623,12 +4784,12 @@ mod tests {
 
         // Measured text width fits completely inside both compact and expanded lyric slots.
         let (compact_tw, reel_tw) = with_measure_context(|cr| {
-            let c = make_layout(cr, "Sans", COMPACT_TITLE_SIZE, Weight::Semibold, long_verse);
+            let c = make_layout(cr, "Sans", karaoke::COMPACT_SIZE, Weight::Semibold, long_verse);
             c.set_single_paragraph_mode(true);
             let r = make_layout(
                 cr,
                 "Sans",
-                karaoke::REEL_ACTIVE_SIZE,
+                karaoke::REEL_MIN_SIZE,
                 Weight::Semibold,
                 long_verse,
             );
@@ -5142,6 +5303,178 @@ mod perf_bench {
         });
     }
 
+    /// Plays a song at 144 frames per second: in the pill, in the open player, while the reader
+    /// scrolls away and back, and in the pill again.
+    fn lyric_frames(scale: f64, mut each: impl FnMut(&Motion<MediaCardView>, &LiveParts, Instant, bool, (i32, i32))) {
+        const FONT: &str = "Sans";
+        let words = |start: u64, text: &str, ms: &[u64]| {
+            let (mut at, mut byte) = (start * 1000, 0);
+            let spans: Vec<_> = text
+                .split(' ')
+                .zip(ms)
+                .map(|(word, ms)| {
+                    let from = at;
+                    at += ms * 1000;
+                    byte += word.len() + 1;
+                    TimedSpan { start_us: from, end_us: at, bytes: byte - word.len() - 1..byte - 1 }
+                })
+                .collect();
+            Cue { start_us: start * 1000, end_us: at, text: text.into(), spans }
+        };
+        let song = Timeline::new(vec![
+            words(300, "Follow the light", &[500, 300, 1500]),
+            words(2600, "Over the water that carries every voice", &[300, 200, 700, 200, 400, 300, 700]),
+            words(5600, "Drift with the tide tonight", &[500, 200, 200, 800, 1700]),
+            words(9000, "Stars on the glow", &[300, 300, 200, 1200]),
+            words(13500, "Hold on until the dawn", &[500, 500, 400, 200, 1800]),
+        ]);
+        let start = Instant::now();
+        let mut card = MediaCardView {
+            track_key: "song".into(),
+            stack_pos: (0, 1),
+            player_name: "Player".into(),
+            title: "Light on the Water".into(),
+            captions: Some(Rc::new(song.unwrap().with_pauses())),
+            plain_lyrics: None,
+            caption_track_badge: None,
+            caption_track_label: None,
+            icon: TrackIcon::Cover(synth_cover(112)),
+            playing: true,
+            can_go_previous: true,
+            can_go_next: true,
+            can_toggle_play: true,
+            can_seek: true,
+            length_us: Some(180_000_000),
+            base_position_us: 0,
+            position_anchor: start,
+            rate: 1.0,
+            displayed_pos_secs: 0,
+            displayed_cue_index: Some(0),
+            timer_text: String::from("0:00/3:00"),
+            metrics: default_media_metrics(),
+        };
+        card.metrics = measure_media_card(&card, BASE_PANEL_WIDTH, MAX_VERSE_WIDTH, FONT);
+        let layout = card.target_layout();
+        let rows = card.captions.as_ref().unwrap().rows().len();
+        let size = ((700.0 * scale) as i32, (280.0 * scale) as i32);
+        let mut motion = Motion::<MediaCardView>::default();
+        let live = LiveParts::default();
+        let open = |motion: &mut Motion<MediaCardView>, stage| {
+            let card = motion.faces.last().map_or_else(|| card.clone(), |f| f.card.clone());
+            motion.show(card, stage, layout, 1, true, MediaCardView::same_track);
+        };
+        open(&mut motion, Stage::Compact);
+        for frame in 0..18 * 144 {
+            let now = start + std::time::Duration::from_micros(frame * 1_000_000 / 144);
+            let mut events = true;
+            match frame as f64 / 144.0 {
+                t if t == 5.0 => open(&mut motion, Stage::Expanded),
+                t if [9.5, 9.75, 10.0].contains(&t) => { motion.browse_lyrics(-1.0, rows, true); }
+                t if t == 11.0 => { motion.browse_lyrics(0.4, rows, true); }
+                t if [11.5, 11.75, 12.0, 12.25].contains(&t) => { motion.browse_lyrics(1.0, rows, true); }
+                t if t == 14.5 => { motion.browse_lyrics(-2.0, rows, true); }
+                t if t == 15.5 => open(&mut motion, Stage::Compact),
+                _ => events = false,
+            }
+            let face = motion.faces.last_mut().unwrap();
+            let changed = face.card.sync_live_clock(now, BASE_PANEL_WIDTH, MAX_VERSE_WIDTH, FONT);
+            let (progress, row) = (face.card.live_progress(now), face.card.lyric_row(face.card.position_us(now)));
+            motion.update_progress_target(progress, true, false);
+            motion.update_lyric_target(row, true);
+            motion.advance(1.0 / 144.0, true);
+            live.follow(&motion, now);
+            each(&motion, &live, now, changed || events, size);
+        }
+        assert_eq!(motion.browsed_row(), None);
+    }
+
+    fn paint_lyric_frame(surface: &ImageSurface, scale: f64, motion: &Motion<MediaCardView>, now: Instant, areas: Option<[Option<Rect>; 2]>) {
+        let cr = Context::new(surface).unwrap();
+        if let Some(areas) = areas {
+            for r in areas.into_iter().flatten() {
+                let (x0, y0, x1, y1) = widget_rect(r, scale, surface.width(), surface.height()).unwrap();
+                cr.rectangle(f64::from(x0), f64::from(y0), f64::from(x1 - x0), f64::from(y1 - y0));
+            }
+            cr.clip();
+        }
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+        cr.paint().unwrap();
+        cr.set_operator(cairo::Operator::Over);
+        let _guard = RasterScaleGuard::new(scale);
+        if motion.pose().open <= 0.002 {
+            return;
+        }
+        configure_crisp_context(&cr);
+        cr.scale(scale, scale);
+        let frame = Frame { motion, now, animate: true, scrub: None, palette: &Palette::default(), material: GLASS, font: "Sans" };
+        frame.paint(&cr, f64::from(surface.width()) / scale * 0.5).unwrap();
+    }
+
+    const GLASS: Material = Material { translucency: 60, compositor_blur: true, high_contrast: false };
+
+    #[test]
+    fn painting_only_the_lyrics_and_the_bar_gives_the_same_frames() {
+        let scale = 1.2;
+        let mut kept: Option<ImageSurface> = None;
+        let (mut frame, mut alone) = (0, 0);
+        lyric_frames(scale, |motion, live, now, changed, (w, h)| {
+            frame += 1;
+            let center = f64::from(w) / scale * 0.5;
+            let areas = live.areas(motion, center, &Palette::default(), GLASS).filter(|_| !changed);
+            let kept = kept.get_or_insert_with(|| ImageSurface::create(Format::ARgb32, w, h).unwrap());
+            paint_lyric_frame(kept, scale, motion, now, areas);
+            if areas.is_none() {
+                return;
+            }
+            alone += 1;
+            // A whole frame takes long, so look at some of them, and at every one near a change.
+            if frame % 5 != 0 && frame % 144 > 12 {
+                return;
+            }
+            let mut whole = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+            karaoke::clear_cache();
+            paint_lyric_frame(&whole, scale, motion, now, None);
+            let (kept, whole) = (kept.data().unwrap(), whole.data().unwrap());
+            if let Some(i) = kept.iter().zip(whole.iter()).position(|(a, b)| a.abs_diff(*b) > 1) {
+                let i = i as i32 / 4;
+                panic!("frame {frame}: pixel {},{} is out of date", i % w, i / w);
+            }
+        });
+        assert!(alone * 100 > frame * 70, "{alone} of {frame} frames painted only their moving parts");
+    }
+
+    #[test]
+    #[ignore]
+    fn lyric_frame_times() {
+        for scale in [1.0, 1.2, 2.0] {
+            // Pill, player, scrolling by hand, opening and closing.
+            let mut times: [Vec<f64>; 4] = Default::default();
+            for _ in 0..3 {
+                karaoke::clear_cache();
+                let mut surface = None;
+                lyric_frames(scale, |motion, live, now, changed, (w, h)| {
+                    let surface = surface.get_or_insert_with(|| ImageSurface::create(Format::ARgb32, w, h).unwrap());
+                    let started = Instant::now();
+                    let center = f64::from(w) / scale * 0.5;
+                    let areas = live.areas(motion, center, &Palette::default(), GLASS).filter(|_| !changed);
+                    paint_lyric_frame(surface, scale, motion, now, areas);
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let open = motion.expand_blend();
+                    times[if motion.browsed_row().is_some() { 2 } else if open > 0.0 && open < 1.0 { 3 } else { open as usize }].push(ms);
+                });
+            }
+            for (name, times) in ["pill", "player", "scrolling", "opening"].iter().zip(&mut times) {
+                times.sort_by(f64::total_cmp);
+                let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+                println!(
+                    "scale {scale} {name:9} median {:.3} ms, 99% under {:.3} ms, worst {:.3} ms over {} frames",
+                    at(0.5), at(0.99), at(1.0), times.len()
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn lens_frame_times() {
@@ -5186,7 +5519,7 @@ mod perf_bench {
             let mut gsurf = ImageSurface::create(Format::ARgb32, px_w, px_h).unwrap();
             let anchor = Instant::now();
 
-            // 1. compact_karaoke_cover_snake
+            // 1. compact_karaoke_cover_silk
             {
                 let mut card = MediaCardView {
                     track_key: "bench::1".into(),
@@ -5217,7 +5550,7 @@ mod perf_bench {
                 let mut motion = Motion::<MediaCardView>::default();
                 motion.show(card, Stage::Compact, l, 10, false, MediaCardView::same_track);
                 let _ = motion.update_lyric_target(Some(1), false);
-                let name = format!("compact_karaoke_cover_snake_{scale_tag}");
+                let name = format!("compact_karaoke_cover_silk_{scale_tag}");
                 results.push(run_bench(&name, 20, 300, |_| {
                     motion.advance(1.0 / 144.0, true);
                     render_jamewi_frame(&surf, scale, logical_w, anchor, &motion, &palette, material, font);

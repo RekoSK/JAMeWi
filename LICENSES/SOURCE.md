@@ -1,6 +1,6 @@
-# Source for JAMeWi v1.1.0
+# Source for JAMeWi v1.2.0
 
-Download the [application source](https://github.com/RekoSK/JAMeWi/archive/refs/tags/v1.1.0.tar.gz) and extract it. It includes the [lockfile](https://github.com/RekoSK/JAMeWi/blob/v1.1.0/Cargo.lock), packaging scripts and notices. The x86-64 Linux packages use `rustc 1.95.0 (59807616e 2026-04-14)` ([Rust library source](https://github.com/rust-lang/rust/tree/59807616e1fa2540724bfbac14d7976d7e4a3860/library)) and [ReLib 2.0.0](https://github.com/RekoSK/ReLib/archive/264ac6315c55076b27840f5f0798aa854e848910.tar.gz).
+Download the [application source](https://github.com/RekoSK/JAMeWi/archive/refs/tags/v1.2.0.tar.gz) and extract it. It includes the [lockfile](https://github.com/RekoSK/JAMeWi/blob/v1.2.0/Cargo.lock), packaging scripts and notices. The x86-64 Linux packages use `rustc 1.95.0 (59807616e 2026-04-14)` ([Rust library source](https://github.com/rust-lang/rust/tree/59807616e1fa2540724bfbac14d7976d7e4a3860/library)) and [ReLib 2.1.0](https://github.com/RekoSK/ReLib/archive/07c375a4bc5d4c85bdf213d8a3c4f91196887d7c.tar.gz).
 
 Install Rust and Cargo, pkg-config, a C compiler and the development files for GTK 3, gtk-layer-shell and Wayland. Run these commands from the extracted directory.
 
@@ -14,7 +14,7 @@ Cargo downloads the exact sources to `registry/src` and `git/checkouts` under `$
 
 ## Build the packages
 
-Run `bash packaging/release.sh` with the release compiler, Bash, GNU tar, gzip, GNU coreutils and dpkg-deb installed. This writes the Debian package, tarball and checksums to `dist/`. The release executables use system libraries. See the [README](https://github.com/RekoSK/JAMeWi/blob/v1.1.0/README.md) for runtime dependencies and installation.
+Run `bash packaging/release.sh` with the release compiler, Bash, GNU tar, gzip, GNU coreutils and dpkg-deb installed. This writes the Debian package, tarball and checksums to `dist/`. The release executables use system libraries. See the [README](https://github.com/RekoSK/JAMeWi/blob/v1.2.0/README.md) for runtime dependencies and installation.
 
 For Arch Linux, install `base-devel` and run `cd packaging && makepkg -s` from the same source tree. The PKGBUILD runs the tests and builds the Arch package separately. Include the final `.pkg.tar.zst` in `SHA256SUMS` alongside the other two downloads.
 

@@ -3810,7 +3810,6 @@ After 100 hours &lt;3
         assert_eq!(&cues[1].text[cues[1].spans[1].bytes.clone()], "ging");
         assert_eq!(cues[1].spans[1].start_us, 5_500_000);
         assert_eq!(cues[1].spans[1].end_us, 6_250_000);
-        assert_eq!(cues[1].sweep(6_750_000).unwrap().1, 1.0);
     }
 
     #[test]

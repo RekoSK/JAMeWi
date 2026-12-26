@@ -1,6 +1,6 @@
 [package]
 name = "jamewi"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Just Another Media Widget — Dynamic Island for Linux Wayland"
@@ -13,7 +13,7 @@ gtk = { version = "0.18.2", features = ["v3_24"] }
 gtk-layer-shell = { version = "0.8.2", features = ["v0_6"] }
 libc = "0.2"
 pangocairo = "0.18"
-reko-lib = { git = "https://github.com/RekoSK/ReLib", rev = "264ac6315c55076b27840f5f0798aa854e848910", features = ["island-peer", "lens", "snake-progress"] }
+reko-lib = { git = "https://github.com/RekoSK/ReLib", rev = "07c375a4bc5d4c85bdf213d8a3c4f91196887d7c", features = ["island-peer", "lens", "silk-progress"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10" }

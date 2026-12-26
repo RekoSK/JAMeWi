@@ -1058,7 +1058,7 @@ fn demo_lyrics() -> Option<captions::Timeline> {
             });
         }
     }
-    captions::Timeline::new(cues)
+    captions::Timeline::new(cues).map(captions::Timeline::with_pauses)
 }
 
 // Original line-synced (full-verse) demonstration lyrics with short, medium, and long verses
@@ -1095,7 +1095,7 @@ fn demo_full_verse_lyrics() -> Option<captions::Timeline> {
             });
         }
     }
-    captions::Timeline::new(cues)
+    captions::Timeline::new(cues).map(captions::Timeline::with_pauses)
 }
 
 fn start_demo_playback(app: &Rc<App>) {

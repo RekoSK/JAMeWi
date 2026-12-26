@@ -125,18 +125,18 @@ pub struct Cue {
     pub spans: Vec<TimedSpan>,
 }
 
-impl Cue {
-    /// The last started span remains filled in a vocal gap. Before the first span
-    /// the entire line is upcoming. Re-evaluating this after a seek is sufficient.
-    pub fn sweep(&self, pos: u64) -> Option<(&TimedSpan, f64)> {
-        let i = self
-            .spans
-            .partition_point(|s| s.start_us <= pos)
-            .checked_sub(1)?;
-        let span = &self.spans[i];
-        let fraction = (pos - span.start_us) as f64 / (span.end_us - span.start_us) as f64;
-        Some((span, fraction.min(1.0)))
-    }
+/// How early a line takes the middle before it is sung.
+pub const LINE_LEAD_US: u64 = 220_000;
+/// A silence between two lines of a song that is long enough to show as a pause.
+const PAUSE_US: u64 = 2_000_000;
+/// How long a sung line stays in the middle before a pause takes over.
+const PAUSE_DELAY_US: u64 = 300_000;
+
+/// One row of the lyrics: a line, or the pause between two lines of a song.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Cue(usize),
+    Pause { from_us: u64, to_us: u64 },
 }
 
 #[derive(Debug)]
@@ -145,9 +145,57 @@ pub struct Timeline {
     // Subtitles can overlap. This bounds a backwards search to just the cues
     // that might still be visible, even hours into a movie.
     latest_ends: Vec<u64>,
+    rows: Vec<Row>,
+    /// The row of every cue.
+    cue_rows: Vec<usize>,
+    /// Lyrics of a song, whose longer silences are rows of their own.
+    song: bool,
 }
 
 impl Timeline {
+    fn build(cues: Vec<Cue>, latest_ends: Vec<u64>, song: bool) -> Self {
+        let mut rows = Vec::with_capacity(cues.len());
+        let mut cue_rows = Vec::with_capacity(cues.len());
+        for (i, cue) in cues.iter().enumerate() {
+            if let Some(&end) = i.checked_sub(1).and_then(|before| latest_ends.get(before))
+                && song
+                && cue.start_us.saturating_sub(end) >= PAUSE_US
+            {
+                rows.push(Row::Pause {
+                    from_us: end + PAUSE_DELAY_US,
+                    to_us: cue.start_us - LINE_LEAD_US,
+                });
+            }
+            cue_rows.push(rows.len());
+            rows.push(Row::Cue(i));
+        }
+        Self {
+            cues,
+            latest_ends,
+            rows,
+            cue_rows,
+            song,
+        }
+    }
+
+    /// Show the longer silences of a song. Subtitles go quiet all the time, so they stay without.
+    pub fn with_pauses(self) -> Self {
+        Self::build(self.cues, self.latest_ends, true)
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// The row in the middle at `pos`, see [`Self::display_focus_index`].
+    pub fn row_at(&self, pos: u64, lead_us: u64) -> usize {
+        let row = self.cue_rows[self.display_focus_index(pos, lead_us)];
+        match self.rows.get(row + 1) {
+            Some(Row::Pause { from_us, .. }) if pos >= *from_us => row + 1,
+            _ => row,
+        }
+    }
+
     pub fn new(mut cues: Vec<Cue>) -> Option<Self> {
         cues.retain(|c| c.end_us > c.start_us && !c.text.trim().is_empty() && c.text.len() <= 8192);
         if cues.is_empty() {
@@ -180,7 +228,7 @@ impl Timeline {
             end = end.max(cue.end_us);
             latest_ends.push(end);
         }
-        Some(Self { cues, latest_ends })
+        Some(Self::build(cues, latest_ends, false))
     }
 
     pub fn len(&self) -> usize {
@@ -231,10 +279,11 @@ impl Timeline {
     /// negative advances cues earlier, clamping at `0` and dropping cues that end at or before `0`).
     pub fn shifted(&self, delay_us: i64) -> Option<Self> {
         if delay_us == 0 {
-            return Some(Self {
-                cues: self.cues.clone(),
-                latest_ends: self.latest_ends.clone(),
-            });
+            return Some(Self::build(
+                self.cues.clone(),
+                self.latest_ends.clone(),
+                self.song,
+            ));
         }
         let shift = |t: u64| -> Option<u64> {
             if delay_us >= 0 {
@@ -287,10 +336,7 @@ impl Timeline {
                 spans,
             });
         }
-        (!out.is_empty()).then_some(Self {
-            cues: out,
-            latest_ends,
-        })
+        (!out.is_empty()).then(|| Self::build(out, latest_ends, self.song))
     }
 }
 
@@ -373,7 +419,7 @@ fn resolve(request: &Request, cancelled: &AtomicBool) -> ResolveOutcome {
         }
         match lookup.lyrics {
             lrclib::Lyrics::Timed(cues) => {
-                if let Some(timeline) = Timeline::new(cues) {
+                if let Some(timeline) = Timeline::new(cues).map(Timeline::with_pauses) {
                     return ResolveOutcome {
                         timeline: Some(timeline),
                         options: discovered_options,
@@ -817,11 +863,40 @@ mod tests {
         ];
         let t = Timeline::new(vec![bad, good]).unwrap();
         assert!(t.at(13).unwrap().spans.is_empty());
-        let c = t.at(100).unwrap();
-        assert!(c.sweep(104).is_none());
-        assert_eq!(c.sweep(135).unwrap().1, 1.0);
-        assert_eq!(c.sweep(175).unwrap().1, 0.5);
-        assert_eq!(c.sweep(150).unwrap().1, 0.0);
+        assert_eq!(t.at(100).unwrap().spans.len(), 2);
+    }
+
+    #[test]
+    fn only_songs_show_their_longer_silences_as_rows() {
+        let cues = || {
+            vec![
+                line(0, 3_000_000, "first"),
+                line(3_500_000, 5_000_000, "second"),
+                line(10_000_000, 12_000_000, "third"),
+            ]
+        };
+        let subtitles = Timeline::new(cues()).unwrap();
+        assert_eq!(subtitles.rows(), [Row::Cue(0), Row::Cue(1), Row::Cue(2)]);
+
+        let song = Timeline::new(cues()).unwrap().with_pauses();
+        let pause = Row::Pause { from_us: 5_300_000, to_us: 9_780_000 };
+        assert_eq!(song.rows(), [Row::Cue(0), Row::Cue(1), pause, Row::Cue(2)]);
+        for (pos, row) in [
+            (0, 0),
+            (3_300_000, 1),
+            (5_200_000, 1),
+            (5_300_000, 2),
+            (9_779_999, 2),
+            (9_780_000, 3),
+            (60_000_000, 3),
+        ] {
+            assert_eq!(song.row_at(pos, LINE_LEAD_US), row, "at {pos}");
+        }
+
+        // Moving the lyrics in time takes the pauses along.
+        let later = song.shifted(1_000_000).unwrap();
+        assert_eq!(later.rows()[2], Row::Pause { from_us: 6_300_000, to_us: 10_780_000 });
+        assert_eq!(song.shifted(0).unwrap().rows(), song.rows());
     }
 
     #[test]

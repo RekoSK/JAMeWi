@@ -18,7 +18,7 @@ use reko_lib::island_peer::{
     IslandSlotState, PeerSlot, PlacementConfig,
 };
 use reko_lib::lens::{Lift, Shape, SpringTuning, GATHER, SPREAD};
-use reko_lib::snake_progress::SnakeMotion;
+use reko_lib::silk_progress::{SilkFlow, SilkMotion};
 use reko_lib::wayland_blur::RegionScratch;
 #[cfg(test)]
 use reko_lib::wayland_blur::clamped_rounded_rect_region;
@@ -32,7 +32,7 @@ pub use reko_lib::motion::{lerp, smoothstep, Spring};
 use crate::mpris::Stage;
 
 pub const EXPANDED_HEIGHT: f64 = 114.0;
-pub const EXPANDED_LYRICS_HEIGHT: f64 = 195.0;
+pub const EXPANDED_LYRICS_HEIGHT: f64 = 212.0;
 pub const EXPANDED_RADIUS: f64 = 24.0;
 
 pub const MINIMIZED_HEIGHT: f64 = 32.0;
@@ -55,6 +55,8 @@ pub enum ControlId {
     Captions,
     LyricPrev,
     LyricNext,
+    /// The line in the middle, while the reader scrolls through the lyrics.
+    LyricHere,
     TrackPrev,
     TrackNext,
 }
@@ -69,8 +71,14 @@ pub const CONTENT_FADE_OUT_DUR: f64 = 0.085;
 pub const CONTENT_FADE_IN_DUR: f64 = 0.145;
 /// Crisp directional roll duration for counter transitions (`1/2` -> `2/2`, `165ms`).
 pub const COUNTER_ROLL_DUR: f64 = 0.165;
-/// Critically damped Apple-style lyric scroll frequency (~74% settled by 100ms, ~96% by 200ms).
-const LYRIC_SCROLL_OMEGA: f64 = 24.0;
+/// Pace of a change of lyric rows, critically damped (~85% by 200ms). It starts ahead of the line.
+const LYRIC_SCROLL_OMEGA: f64 = 17.0;
+/// Pace at which the rows below follow the one in the middle.
+const LYRIC_TRAIL_OMEGA: f64 = 30.0;
+/// Pace at which the lyrics follow the reader's hand.
+const BROWSE_OMEGA: f64 = 32.0;
+/// Seconds without scrolling after which the nearest line moves to the middle.
+const BROWSE_REST: f64 = 0.16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IconPose {
@@ -431,6 +439,18 @@ enum ExitPhase {
 }
 
 #[derive(Clone, Debug)]
+struct Browse {
+    /// Row in the middle.
+    view: Spring,
+    /// Seconds since the last scroll.
+    idle: f64,
+    /// The sung line has left the middle, so finding it there again means something.
+    away: bool,
+    /// The player closed in the meantime.
+    left: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct CounterRoll {
     pub from: String,
     pub to: String,
@@ -496,6 +516,7 @@ pub struct Motion<T> {
     captions_focus: Spring,
     lyric_prev_focus: Spring,
     lyric_next_focus: Spring,
+    lyric_here_focus: Spring,
     track_prev_focus: Spring,
     track_next_focus: Spring,
     hovered_control: Option<ControlId>,
@@ -511,8 +532,17 @@ pub struct Motion<T> {
     pill_target_width: f64,
     expanded_target_size: (f64, f64),
     stage_goal: Option<Stage>,
-    snake: SnakeMotion,
+    silk: SilkMotion,
+    /// Whether the silk bar already follows the length of the current track.
+    timed: bool,
     lyric_scroll: Option<Spring>,
+    lyric_trail: Spring,
+    /// Where the reader scrolled to. The lyrics stop following playback until it ends.
+    browse: Option<Browse>,
+    browse_blend: Spring,
+    /// Frames in a row in which nothing but the lyrics and the progress bar moved.
+    quiet: u32,
+    lyrics_moving: bool,
     counter_label: Option<String>,
     last_counter_label: Option<String>,
     counter_roll: Option<CounterRoll>,
@@ -548,6 +578,7 @@ impl<T> Default for Motion<T> {
             captions_focus: Spring::at(0.0),
             lyric_prev_focus: Spring::at(0.0),
             lyric_next_focus: Spring::at(0.0),
+            lyric_here_focus: Spring::at(0.0),
             track_prev_focus: Spring::at(0.0),
             track_next_focus: Spring::at(0.0),
             hovered_control: None,
@@ -562,8 +593,14 @@ impl<T> Default for Motion<T> {
             pill_target_width: CIRCLE_SIZE,
             expanded_target_size: (CIRCLE_SIZE, EXPANDED_HEIGHT),
             stage_goal: None,
-            snake: SnakeMotion::default(),
+            silk: SilkMotion::default(),
+            timed: false,
             lyric_scroll: None,
+            lyric_trail: Spring::at(0.0),
+            browse: None,
+            browse_blend: Spring::at(0.0),
+            quiet: 0,
+            lyrics_moving: false,
             counter_label: None,
             last_counter_label: None,
             counter_roll: None,
@@ -882,7 +919,7 @@ impl<T> Motion<T> {
         }
     }
 
-    /// Alpha (`0.0..=1.0`) for the right-hand song title, Material snake bar, and timestamp.
+    /// Alpha (`0.0..=1.0`) for the right-hand song title, silk progress bar, and timestamp.
     /// Hidden during the 50×50 circular icon pop-in/out beat; stays continuously at `1.0` across
     /// Compact, Hovered/Expanded, and live full-verse width resizes so content never fades out.
     pub fn right_content_alpha(&self, pill_width: f64, expanded_width: f64) -> f64 {
@@ -967,20 +1004,41 @@ impl<T> Motion<T> {
         }
     }
 
-    pub fn wave_phase(&self) -> f64 {
-        self.snake.phase()
+    /// The progress bar of the current track, whose live fraction is `raw_progress`. A stream
+    /// without a length fills the whole bar.
+    pub fn progress_silk(&self, raw_progress: Option<f64>) -> SilkMotion {
+        match raw_progress {
+            Some(raw) if !self.timed => self.silk.showing(raw),
+            Some(_) => self.silk,
+            None => self.silk.showing(1.0),
+        }
     }
 
-    pub fn display_progress(&self, raw_progress: Option<f64>) -> Option<f64> {
-        raw_progress.map(|raw| {
-            self.snake
-                .progress()
-                .unwrap_or_else(|| raw.clamp(0.0, 1.0))
-        })
+    /// Follow the track. The ribbons flow while it plays and fold away when it pauses.
+    pub fn update_progress_target(
+        &mut self,
+        target: Option<f64>,
+        animate: bool,
+        high_contrast: bool,
+    ) {
+        let progress = target.unwrap_or(1.0);
+        if self.timed != target.is_some() || target.is_none() {
+            // A new track, or one whose length just became known, starts where it is.
+            self.silk = self.silk.showing(progress);
+        }
+        self.timed = target.is_some();
+        let flow = if self.play_blend.goal > 0.5 {
+            SilkFlow::in_progress(Some(progress), animate, high_contrast)
+        } else {
+            SilkFlow::Flat
+        };
+        self.silk.retarget(progress, flow, animate);
     }
 
-    pub fn update_progress_target(&mut self, target: Option<f64>, animate: bool) {
-        self.snake.retarget(target, animate);
+    /// Put the bar where the pointer let go of it.
+    pub fn drop_progress(&mut self, progress: f64) {
+        self.silk = self.silk.showing(progress);
+        self.timed = true;
     }
 
     pub fn lyric_scroll(&self, fallback_index: usize) -> f64 {
@@ -1006,19 +1064,145 @@ impl<T> Motion<T> {
                     // in the seek direction instead of whipping dozens of lines past.
                     s.value = goal - distance.signum() * 1.15;
                     s.velocity = 0.0;
+                    self.lyric_trail.snap(s.value);
                 }
                 s.goal = goal;
                 true
             }
             _ => {
                 self.lyric_scroll = Some(Spring::at(goal));
+                self.lyric_trail.snap(goal);
                 false
             }
         }
     }
 
-    pub fn snap_lyric_scroll(&mut self, target: Option<usize>) {
+    /// Show a row at once. `dt` is the time since the last call, for a reader who stopped scrolling.
+    pub fn snap_lyric_scroll(&mut self, target: Option<usize>, dt: f64) {
         self.lyric_scroll = target.map(|i| Spring::at(i as f64));
+        self.lyric_trail.snap(target.map_or(0.0, |i| i as f64));
+        self.follow_browse(dt, false);
+    }
+
+    /// Row in the middle of the pill, and the same a moment later for the rows below it.
+    pub fn pill_lyrics(&self, playing: usize) -> (f64, f64) {
+        let scroll = self.lyric_scroll(playing);
+        (scroll, if self.lyric_scroll.is_some() { self.lyric_trail.value } else { scroll })
+    }
+
+    /// The same for the open player, where the reader may have scrolled elsewhere. The last value
+    /// is 1 while that lasts.
+    pub fn reel_lyrics(&self, playing: usize) -> (f64, f64, f64) {
+        let (scroll, trail) = self.pill_lyrics(playing);
+        let blend = self.browse_blend.value.clamp(0.0, 1.0);
+        match &self.browse {
+            Some(browse) => (browse.view.value, browse.view.value, blend),
+            None => (scroll, trail, blend),
+        }
+    }
+
+    /// Row the reader scrolled to.
+    pub fn browsed_row(&self) -> Option<usize> {
+        self.browse.as_ref().map(|b| b.view.goal.round().max(0.0) as usize)
+    }
+
+    /// Scroll the lyrics of the open player by a number of rows, out of `rows`.
+    pub fn browse_lyrics(&mut self, delta: f64, rows: usize, animate: bool) -> bool {
+        let Some(follow) = self.lyric_scroll.filter(|_| rows > 0) else {
+            return false;
+        };
+        let last = rows as f64 - 1.0;
+        let browse = self.browse.get_or_insert(Browse {
+            view: follow,
+            idle: 0.0,
+            away: false,
+            left: false,
+        });
+        let goal = (browse.view.goal + delta).clamp(0.0, last);
+        let moved = goal != browse.view.goal;
+        browse.view.goal = goal;
+        browse.idle = 0.0;
+        self.follow_browse(0.0, animate);
+        moved
+    }
+
+    /// Go back to following playback, from where the reader is.
+    pub fn end_browse(&mut self, animate: bool) {
+        self.browse_blend.goal = 0.0;
+        if !animate {
+            self.browse_blend.snap(0.0);
+        }
+        let Some(browse) = self.browse.take() else { return };
+        let Some(scroll) = &mut self.lyric_scroll else { return };
+        if animate {
+            let distance = scroll.goal - browse.view.value;
+            let near = distance.abs() <= 2.5;
+            scroll.value = if near { browse.view.value } else { scroll.goal - distance.signum() * 1.15 };
+            scroll.velocity = if near { browse.view.velocity } else { 0.0 };
+            self.lyric_trail = Spring::at(scroll.value);
+        }
+    }
+
+    /// Settle on a line once the reader stops, and follow playback again when the sung line is
+    /// back in the middle or the player closes. Returns whether that needs more frames.
+    fn follow_browse(&mut self, dt: f64, animate: bool) -> bool {
+        let expanded = self.stage_goal == Some(Stage::Expanded);
+        let hidden = self.expanded_controls_alpha() <= 0.0;
+        let playing = self.lyric_scroll.map(|s| s.goal);
+        let Some(browse) = &mut self.browse else {
+            return self.browse_blend.advance_critical(dt, 20.0);
+        };
+        browse.left |= !expanded;
+        if browse.left && (expanded || hidden || !animate) {
+            // The closing player keeps its rows until they are gone. The pill never left.
+            if hidden || !animate {
+                self.browse = None;
+                self.browse_blend.snap(0.0);
+            } else {
+                self.end_browse(animate);
+            }
+            return false;
+        }
+        browse.idle += dt;
+        let resting = browse.idle >= BROWSE_REST;
+        if resting {
+            browse.view.goal = browse.view.goal.round();
+        }
+        let moving = if animate {
+            browse.view.advance_critical(dt, BROWSE_OMEGA)
+        } else {
+            // From line to line. The goal still adds up the small steps of a touchpad.
+            browse.view.value = browse.view.goal.round();
+            browse.view.velocity = 0.0;
+            false
+        };
+        let Some(playing) = playing else {
+            self.browse = None;
+            return false;
+        };
+        let off = (browse.view.goal - playing).abs();
+        browse.away |= off >= 0.75;
+        // On the way through, only the line itself counts. A hand at rest has chosen the nearest.
+        if off < if resting { 0.5 } else { 0.08 } && (browse.away || resting) {
+            self.end_browse(animate);
+            return true;
+        }
+        self.browse_blend.goal = 1.0;
+        if !animate {
+            self.browse_blend.snap(1.0);
+        }
+        self.browse_blend.advance_critical(dt, 20.0) | moving | !resting
+    }
+
+    /// Whether only the lyrics and the progress bar changed since the last frame, so that the
+    /// rest of the island can stay as it is.
+    pub fn is_quiet(&self) -> bool {
+        self.quiet >= 2
+    }
+
+    /// Whether rows of lyrics changed place in the last frame.
+    pub fn lyrics_moving(&self) -> bool {
+        self.lyrics_moving
     }
 
     pub fn set_playing(&mut self, playing: bool, animate: bool) -> bool {
@@ -1072,6 +1256,10 @@ impl<T> Motion<T> {
         set(
             &mut self.lyric_next_focus,
             control == Some(ControlId::LyricNext),
+        );
+        set(
+            &mut self.lyric_here_focus,
+            control == Some(ControlId::LyricHere),
         );
         set(
             &mut self.track_prev_focus,
@@ -1130,6 +1318,7 @@ impl<T> Motion<T> {
             ControlId::Captions => self.captions_focus.value.clamp(0.0, 1.0),
             ControlId::LyricPrev => self.lyric_prev_focus.value.clamp(0.0, 1.0),
             ControlId::LyricNext => self.lyric_next_focus.value.clamp(0.0, 1.0),
+            ControlId::LyricHere => self.lyric_here_focus.value.clamp(0.0, 1.0),
             ControlId::TrackPrev => self.track_prev_focus.value.clamp(0.0, 1.0),
             ControlId::TrackNext => self.track_next_focus.value.clamp(0.0, 1.0),
             ControlId::Progress => 0.0,
@@ -1161,8 +1350,11 @@ impl<T> Motion<T> {
             self.play_blend.snap(1.0);
             self.icon_pop.snap(0.0);
             self.stack_chrome.snap(0.0);
-            self.snake.retarget(None, false);
+            self.silk = SilkMotion::default();
+            self.timed = false;
             self.lyric_scroll = None;
+            self.browse = None;
+            self.browse_blend.snap(0.0);
             self.counter_label = None;
             self.last_counter_label = None;
             self.faces.clear();
@@ -1301,8 +1493,11 @@ impl<T> Motion<T> {
             self.minimize.snap(0.0);
             self.play_blend.snap(1.0);
             self.in_place_morph = false;
-            self.snake = SnakeMotion::default();
+            self.silk = SilkMotion::default();
+            self.timed = false;
             self.lyric_scroll = None;
+            self.browse = None;
+            self.browse_blend.snap(0.0);
             self.counter_label = None;
             self.last_counter_label = None;
             self.counter_roll = None;
@@ -1333,8 +1528,9 @@ impl<T> Motion<T> {
         } else {
             let dir = f64::from(switch_dir.signum());
             if let Some(prev_face) = self.faces.last_mut() {
-                prev_face.frozen_progress = self.snake.progress();
-                prev_face.frozen_lyric_scroll = self.lyric_scroll.map(|s| s.value);
+                prev_face.frozen_progress = self.silk.progress().filter(|_| self.timed);
+                prev_face.frozen_lyric_scroll =
+                    self.browse.as_ref().map(|b| b.view).or(self.lyric_scroll).map(|s| s.value);
                 prev_face.exiting = true;
                 if dir.abs() > 0.01 {
                     prev_face.slide_dir = dir;
@@ -1344,8 +1540,11 @@ impl<T> Motion<T> {
             self.faces.retain(|f| f.opacity > 0.004);
 
             self.pressed_control = None;
-            self.snake.retarget(None, false);
+            // The next track takes over the ribbons and brings its own fill.
+            self.timed = false;
             self.lyric_scroll = None;
+            self.browse = None;
+            self.browse_blend.snap(0.0);
 
             let immediate_content = was_hidden || !animate || self.pill_hold > 0.0;
             let (initial_opacity, enter_progress) = if immediate_content {
@@ -1601,6 +1800,7 @@ impl<T> Motion<T> {
             | self.captions_focus.advance_critical(dt_clamped, 58.0)
             | self.lyric_prev_focus.advance_critical(dt_clamped, 58.0)
             | self.lyric_next_focus.advance_critical(dt_clamped, 58.0)
+            | self.lyric_here_focus.advance_critical(dt_clamped, 58.0)
             | self.track_prev_focus.advance_critical(dt_clamped, 58.0)
             | self.track_next_focus.advance_critical(dt_clamped, 58.0)
             | (self.pill_hold > 0.0);
@@ -1611,10 +1811,6 @@ impl<T> Motion<T> {
             .max(self.x_offset.velocity.abs() * 1.3)
             .max(self.open.velocity.abs() * 90.0);
         moving |= self.lift.advance(dt_clamped, speed, 45.0, 620.0);
-
-        if let Some(ls) = &mut self.lyric_scroll {
-            moving |= ls.advance_critical(dt_clamped, LYRIC_SCROLL_OMEGA);
-        }
 
         if let Some(roll) = &mut self.counter_roll {
             if dt_clamped > 0.0 {
@@ -1627,13 +1823,28 @@ impl<T> Motion<T> {
             }
         }
 
-        // Run the wave while the playing track and its indicator are visible.
-        let wave_running = animate_wave
+        self.quiet = if moving || self.faces.len() != 1 || self.faces[0].opacity < 0.999 {
+            0
+        } else {
+            self.quiet.saturating_add(1)
+        };
+        let mut rows_moving = self.follow_browse(dt_clamped, true);
+        if let Some(scroll) = &mut self.lyric_scroll {
+            rows_moving |= scroll.advance_critical(dt_clamped, LYRIC_SCROLL_OMEGA);
+            self.lyric_trail.goal = scroll.value;
+            rows_moving |= self.lyric_trail.advance_critical(dt_clamped, LYRIC_TRAIL_OMEGA);
+        }
+        self.lyrics_moving = rows_moving;
+        moving |= rows_moving;
+
+        // Move the progress bar while it is visible. Its ribbons open once the pill makes room.
+        if animate_wave
             && self.is_open_goal()
             && self.pill_hold == 0.0
             && self.minimize.value < 0.98
-            && self.play_blend.value > 0.01;
-        moving |= self.snake.advance(dt_clamped, wave_running);
+        {
+            moving |= self.silk.advance(dt_clamped);
+        }
 
         // Sequential directional content swap (`Container morph` / `Text state swap` recipe):
         // Phase 1: Outgoing soundtrack fades out with subtle directional drift over `85ms`.
@@ -1728,8 +1939,11 @@ impl<T> Motion<T> {
                     self.stack_chrome.snap(0.0);
                     self.exit_phase = ExitPhase::None;
                     self.suppress_right_text = false;
-                    self.snake.retarget(None, false);
+                    self.silk = SilkMotion::default();
+                    self.timed = false;
                     self.lyric_scroll = None;
+                    self.browse = None;
+                    self.browse_blend.snap(0.0);
                     self.counter_label = None;
                     self.counter_roll = None;
                     self.faces.clear();
@@ -1870,7 +2084,7 @@ mod tests {
             let moving = motion.advance(1.0 / 120.0, false);
             assert!(
                 motion.right_content_alpha(256.0, 336.0) > 0.95,
-                "title and snake timer stay visible in-place during hover enlargement"
+                "title and progress bar stay visible in-place during hover enlargement"
             );
             if !moving {
                 break;
@@ -2013,6 +2227,173 @@ mod tests {
         assert!((pill_pose.width - 256.0).abs() < 0.05);
         assert!((pill_pose.height - CIRCLE_SIZE).abs() < 0.05);
         assert!((pill_pose.top_y - SURFACE_TOP).abs() < 0.05);
+    }
+
+    #[test]
+    fn ribbons_follow_playback_and_carry_over_to_the_next_track() {
+        let layout = TargetLayout {
+            pill_width: 256.0,
+            expanded_size: (340.0, EXPANDED_HEIGHT),
+            stacked: false,
+        };
+        let step = |motion: &mut Motion<u32>, target: Option<f64>, contrast: bool| {
+            (0..400).fold(true, |_, _| {
+                motion.update_progress_target(target, true, contrast);
+                motion.advance(1.0 / 144.0, true)
+            })
+        };
+        let mut motion = Motion::<u32>::default();
+        motion.show(1, Stage::Compact, layout, 1_000, false, |a, b| a == b);
+
+        // Playing keeps the bar flowing. Pausing folds it flat and stops the frames.
+        assert!(step(&mut motion, Some(0.3), false));
+        assert_eq!(motion.progress_silk(Some(0.3)).progress(), Some(0.3));
+        motion.set_playing(false, true);
+        assert!(!step(&mut motion, Some(0.3), false));
+        motion.set_playing(true, true);
+        assert!(!step(&mut motion, Some(0.3), true), "high contrast stays flat");
+        assert!(step(&mut motion, Some(0.3), false));
+
+        // The next track starts at its own position without folding the ribbons.
+        motion.show(2, Stage::Compact, layout, 2_000, true, |a, b| a == b);
+        assert_eq!(motion.faces[0].frozen_progress, Some(0.3));
+        assert_eq!(motion.progress_silk(Some(0.0)).progress(), Some(0.0));
+        motion.update_progress_target(Some(0.0), true, false);
+        assert_eq!(motion.progress_silk(Some(0.0)).progress(), Some(0.0));
+
+        // A stream has no length to show, and dropping the handle needs no glide.
+        motion.update_progress_target(None, true, false);
+        assert_eq!(motion.progress_silk(None).progress(), Some(1.0));
+        motion.update_progress_target(Some(0.4), true, false);
+        assert_eq!(motion.progress_silk(Some(0.4)).progress(), Some(0.4));
+        motion.drop_progress(0.8);
+        assert_eq!(motion.progress_silk(Some(0.4)).progress(), Some(0.8));
+    }
+
+    /// An open player with ten rows of lyrics whose row 4 is sung.
+    fn reading() -> Motion<u32> {
+        let mut motion = Motion::<u32>::default();
+        let layout = TargetLayout {
+            pill_width: 332.0,
+            expanded_size: (380.0, EXPANDED_LYRICS_HEIGHT),
+            stacked: false,
+        };
+        motion.show(1, Stage::Expanded, layout, 1_000, false, |a, b| a == b);
+        motion.update_lyric_target(Some(4), false);
+        motion
+    }
+
+    fn wait(motion: &mut Motion<u32>, playing: usize, frames: u32) -> bool {
+        (0..frames).fold(false, |_, _| {
+            motion.update_lyric_target(Some(playing), true);
+            motion.advance(1.0 / 144.0, true)
+        })
+    }
+
+    #[test]
+    fn the_reader_keeps_a_place_until_the_sung_line_is_back_in_the_middle() {
+        let mut motion = reading();
+        motion.browse_lyrics(-1.0, 10, true);
+        motion.browse_lyrics(-1.0, 10, true);
+        assert!(!wait(&mut motion, 4, 300), "it comes to rest");
+        assert_eq!(motion.reel_lyrics(4), (2.0, 2.0, 1.0));
+        assert!(motion.is_quiet() && !motion.lyrics_moving());
+
+        // The song goes on, and only the pill follows it.
+        wait(&mut motion, 6, 300);
+        assert_eq!((motion.pill_lyrics(6).0, motion.reel_lyrics(6).0), (6.0, 2.0));
+
+        // Neither end of the lyrics can be passed.
+        motion.browse_lyrics(-50.0, 10, true);
+        assert_eq!(motion.browsed_row(), Some(0));
+        motion.browse_lyrics(50.0, 10, true);
+        assert_eq!(motion.browsed_row(), Some(9));
+
+        // Back at the sung line the lyrics follow again, without a jump.
+        motion.browse_lyrics(-2.0, 10, true);
+        assert_eq!(motion.browsed_row(), Some(7));
+        wait(&mut motion, 6, 20);
+        let before = motion.reel_lyrics(6).0;
+        motion.browse_lyrics(-1.0, 10, true);
+        assert_eq!(motion.browsed_row(), None);
+        assert!((motion.reel_lyrics(6).0 - before).abs() < 1e-9);
+        wait(&mut motion, 6, 300);
+        assert_eq!(motion.reel_lyrics(6), (6.0, 6.0, 0.0));
+        wait(&mut motion, 7, 300);
+        assert_eq!(motion.reel_lyrics(7).0, 7.0);
+    }
+
+    #[test]
+    fn the_song_can_catch_up_with_the_reader() {
+        let mut motion = reading();
+        motion.browse_lyrics(2.0, 10, true);
+        wait(&mut motion, 5, 100);
+        assert_eq!(motion.browsed_row(), Some(6));
+        wait(&mut motion, 6, 1);
+        assert_eq!(motion.browsed_row(), None);
+    }
+
+    #[test]
+    fn a_touchpad_moves_by_parts_of_a_row_and_settles_on_the_nearest() {
+        for animate in [true, false] {
+            let rest = |motion: &mut Motion<u32>| match animate {
+                true => _ = wait(motion, 4, 200),
+                false => motion.snap_lyric_scroll(Some(4), 0.25),
+            };
+            let mut motion = reading();
+            // A nudge is not worth leaving the song for.
+            (0..3).for_each(|_| _ = motion.browse_lyrics(0.1, 10, animate));
+            rest(&mut motion);
+            assert_eq!(motion.browsed_row(), None);
+
+            (0..14).for_each(|_| _ = motion.browse_lyrics(0.1, 10, animate));
+            rest(&mut motion);
+            assert_eq!(motion.browsed_row(), Some(5), "animate {animate}");
+            assert_eq!(motion.reel_lyrics(4).0, 5.0);
+            // Passing the sung line quickly does not hold the hand back.
+            motion.browse_lyrics(-1.6, 10, animate);
+            assert_eq!(motion.browsed_row(), Some(3));
+            motion.browse_lyrics(1.3, 10, animate);
+            rest(&mut motion);
+            assert_eq!(motion.browsed_row(), Some(5));
+        }
+    }
+
+    #[test]
+    fn closing_the_player_returns_to_the_song() {
+        let layout = TargetLayout {
+            pill_width: 332.0,
+            expanded_size: (380.0, EXPANDED_LYRICS_HEIGHT),
+            stacked: false,
+        };
+        let mut motion = reading();
+        motion.browse_lyrics(-3.0, 10, true);
+        wait(&mut motion, 4, 200);
+        motion.show(1, Stage::Compact, layout, 2_000, true, |a, b| a == b);
+        // The rows stay while they fade out. The pill shows the song from the first frame.
+        wait(&mut motion, 4, 4);
+        assert_eq!((motion.pill_lyrics(4).0, motion.reel_lyrics(4).0), (4.0, 1.0));
+        wait(&mut motion, 4, 200);
+        assert_eq!(motion.reel_lyrics(4), (4.0, 4.0, 0.0));
+
+        // Opened again before it had closed, it glides back.
+        motion.show(1, Stage::Expanded, layout, 3_000, true, |a, b| a == b);
+        wait(&mut motion, 4, 200);
+        motion.browse_lyrics(-2.0, 10, true);
+        wait(&mut motion, 4, 200);
+        motion.show(1, Stage::Compact, layout, 4_000, true, |a, b| a == b);
+        wait(&mut motion, 4, 3);
+        motion.show(1, Stage::Expanded, layout, 5_000, true, |a, b| a == b);
+        wait(&mut motion, 4, 1);
+        assert_eq!(motion.browsed_row(), None);
+        assert!(motion.reel_lyrics(4).0 < 3.0);
+        wait(&mut motion, 4, 200);
+        assert_eq!(motion.reel_lyrics(4).0, 4.0);
+
+        // Another track starts from its own line.
+        motion.browse_lyrics(-2.0, 10, true);
+        motion.show(2, Stage::Expanded, layout, 6_000, true, |a, b| a == b);
+        assert_eq!(motion.browsed_row(), None);
     }
 
     #[test]
