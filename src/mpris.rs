@@ -464,6 +464,16 @@ impl MediaDesk {
         true
     }
 
+    /// Roll back out of the lip at the top edge because another island in it did.
+    pub fn unroll(&mut self) -> bool {
+        if self.stage != Stage::Minimized {
+            return false;
+        }
+        self.minimized_awaiting_leave = false;
+        self.stage = if self.hovered { Stage::Expanded } else { Stage::Compact };
+        true
+    }
+
     pub fn toggle_expand(&mut self) -> bool {
         if self.tracks.is_empty() {
             return false;
@@ -2926,6 +2936,12 @@ mod tests {
         assert!(desk.hover(true));
         assert_eq!(desk.stage(), Stage::Expanded);
         assert!(desk.hover(false));
+        assert_eq!(desk.stage(), Stage::Compact);
+
+        // Another island opening the shared lip brings it back as the pill.
+        assert!(!desk.unroll());
+        assert!(desk.minimize());
+        assert!(desk.unroll());
         assert_eq!(desk.stage(), Stage::Compact);
         assert!(desk.active().is_some());
 

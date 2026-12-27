@@ -6,11 +6,11 @@ JAMeWi is a Rust media Dynamic Island for Linux Wayland, forked from JANODI and 
 
 ## Install
 
-Download the package for your system from [v1.2.0](https://github.com/RekoSK/JAMeWi/releases/tag/v1.2.0). These builds are for x86-64 Linux on Wayland with layer-shell support.
+Download the package for your system from [v1.2.1](https://github.com/RekoSK/JAMeWi/releases/tag/v1.2.1). These builds are for x86-64 Linux on Wayland with layer-shell support.
 
 On Debian 13, enable [trixie-backports](https://backports.debian.org/Instructions/) for a recent version of `yt-dlp`, then run `sudo apt install ./linux-amd64.deb yt-dlp/trixie-backports`. The package pulls in QuickJS for YouTube captions.
 
-On Arch Linux, run `sudo pacman -U ./jamewi-1.2.0-1-x86_64.pkg.tar.zst`.
+On Arch Linux, run `sudo pacman -U ./jamewi-1.2.1-1-x86_64.pkg.tar.zst`.
 
 You can also extract `linux-x86_64.tar.gz` and run `./jamewi`. The archive uses your system’s GTK 3, gtk-layer-shell, Wayland, curl, FFmpeg and a recent yt-dlp with its JavaScript components and Deno or QuickJS and glibc 2.39 or newer.
 
@@ -67,7 +67,7 @@ cargo run --locked
 - **Built-in `mpv` integration**: Automatically installs a lightweight Lua IPC bridge (`~/.config/mpv/scripts/jamewi.lua`, ignoring non-`mpv` libmpv hosts like `mpvpaper`) so `mpv` works without `mpv-mpris`. Follows `mpv`'s active embedded or external subtitle track, subtitle visibility, subtitle delay (`z`/`Z`), playback speed, seeking, and live stream subtitle fallback.
 - **Icon fallback chain**: Uses `mpris:artUrl` clip/album art (`file://`, `data:`, or `http(s)://`) when available, otherwise resolves the player's application icon (`DesktopEntry` / `Identity`), and falls back to a built-in vector music note glyph.
 - **Hover to enlarge & media controls**: Hovering over the pill morphs it smoothly in place into the full media box with `Previous`, `Play / Pause`, and `Next` controls under the progress bar/timer.
-- **Minimize to top screen edge**: Clicking the top-right minimize button in the full view tucks the Dynamic Island into a slim curved lip at the very top edge of the screen. Hovering that minimized lip expands it back to the full view, and moving the cursor away leaves it as the normal Dynamic Island pill again until minimized again.
+- **Minimize to top screen edge**: Clicking the top-right minimize button in the full view tucks the Dynamic Island into a slim curved lip at the very top edge of the screen. Hovering that minimized lip expands it back to the full view, and moving the cursor away leaves it as the normal Dynamic Island pill again until minimized again. If ReIsland is rolled up too, both share one wider lip, and hovering it brings both back as pills. JAMeWi sits below the lip while only ReIsland is rolled up.
 - **Side-by-side coexistence with JANODI**: Coordinates with JANODI over session D-Bus (`dev.rekosk.Jamewi` ↔ `dev.rekosk.Janodi`). When both islands are visible at once, whichever showed up first shifts smoothly to the left so both sit centered together without overlapping.
 - **Shared ReCircles theme**: Reads and live-reloads `$XDG_CONFIG_HOME/reko/reko.json` (`~/.config/reko/reko.json` by default) and `~/.config/reko/themes/*.json`.
 - **CLI inspection**: `jamewi status` / `jamewi status --json`, and `--no-animation` for immediate transitions and static reduced-motion rendering.

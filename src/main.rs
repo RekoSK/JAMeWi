@@ -444,6 +444,11 @@ impl App {
                     self.sync_active_captions();
                 }
             }
+            Input::Unroll => {
+                if !self.desk.borrow_mut().unroll() {
+                    return;
+                }
+            }
             Input::SelectPrevTrack => {
                 if !self.desk.borrow_mut().select_prev_track() {
                     return;

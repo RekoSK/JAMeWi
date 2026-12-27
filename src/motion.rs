@@ -14,6 +14,7 @@ use gtk::cairo::{self, Context, FillRule, LineJoin, RectangleInt};
 use gtk::cairo::Region;
 use reko_lib::appearance::{lerp_rgb, Palette, Rgb};
 use reko_lib::island_peer::{
+    Dock,
     compute_multi_exit_circle_x_offset, compute_multi_placement, slide_tuning, IslandRole,
     IslandSlotState, PeerSlot, PlacementConfig,
 };
@@ -25,8 +26,11 @@ use reko_lib::wayland_blur::clamped_rounded_rect_region;
 
 pub use reko_lib::appearance::Material;
 pub use reko_lib::island_peer::{
-    CIRCLE_RADIUS, CIRCLE_SIZE, ISLAND_GAP, MINIMIZED_VISIBLE_HEIGHT, MINIMIZED_WIDTH, SURFACE_TOP,
+    CIRCLE_RADIUS, CIRCLE_SIZE, ISLAND_GAP, MINIMIZED_HEIGHT, MINIMIZED_TOP_Y, MINIMIZED_WIDTH,
+    SURFACE_TOP, UNDER_MINIMIZED_TOP,
 };
+#[cfg(test)]
+use reko_lib::island_peer::MINIMIZED_VISIBLE_HEIGHT;
 pub use reko_lib::motion::{lerp, smoothstep, Spring};
 
 use crate::mpris::Stage;
@@ -35,9 +39,7 @@ pub const EXPANDED_HEIGHT: f64 = 114.0;
 pub const EXPANDED_LYRICS_HEIGHT: f64 = 212.0;
 pub const EXPANDED_RADIUS: f64 = 24.0;
 
-pub const MINIMIZED_HEIGHT: f64 = 32.0;
 pub const MINIMIZED_RADIUS: f64 = MINIMIZED_HEIGHT * 0.5;
-pub const MINIMIZED_TOP_Y: f64 = MINIMIZED_VISIBLE_HEIGHT - MINIMIZED_HEIGHT;
 
 pub const PILL_ICON_SIZE: f64 = 38.0;
 pub const PILL_ICON_PAD: f64 = (CIRCLE_SIZE - PILL_ICON_SIZE) * 0.5; // 6.0 -> concentric r = 19.0
@@ -502,6 +504,8 @@ pub struct Motion<T> {
     top_y: Spring,
     expand: Spring,
     minimize: Spring,
+    /// `0.0` while another island draws the lip at the top edge for this one too.
+    presence: Spring,
     lift: Lift,
     /// The shell is on its way to another stage, rather than following its content.
     changing_stage: bool,
@@ -565,6 +569,7 @@ impl<T> Default for Motion<T> {
             top_y: Spring::at(SURFACE_TOP),
             expand: Spring::at(0.0),
             minimize: Spring::at(0.0),
+            presence: Spring::at(1.0),
             lift: Lift::default(),
             changing_stage: false,
             play_blend: Spring::at(1.0),
@@ -702,13 +707,53 @@ impl<T> Motion<T> {
         }
         self.slide = slide_tuning(&self.peers, &sanitized);
         self.peers = sanitized;
-        self.recompute_x_goal(false, animate)
+        let mut moving = self.join_dock(animate);
+        if self.exit_phase == ExitPhase::None
+            && matches!(self.stage_goal, Some(Stage::Compact | Stage::Expanded))
+        {
+            moving |= self.top_y.retarget(self.resting_top(), animate);
+        }
+        self.recompute_x_goal(false, animate) || moving
+    }
+
+    fn is_under_minimized_peer(&self) -> bool {
+        self.peers.iter().any(|p| p.state.is_docked_top())
+    }
+
+    /// Top edge of the pill and the player, which make room for a lip above them.
+    fn resting_top(&self) -> f64 {
+        if self.is_under_minimized_peer() { UNDER_MINIMIZED_TOP } else { SURFACE_TOP }
+    }
+
+    /// Whether the open player answers the pointer up to the edge of the screen. The lip of
+    /// another island there keeps its own hover.
+    pub fn bridges_top(&self) -> bool {
+        self.stage_goal() == Some(Stage::Expanded) && !self.is_under_minimized_peer()
+    }
+
+    pub fn peers(&self) -> &[PeerSlot] {
+        &self.peers
+    }
+
+    /// Share one lip with the other islands rolled up to the top edge.
+    fn join_dock(&mut self, animate: bool) -> bool {
+        if self.exit_phase != ExitPhase::None {
+            // Leaving the lip must not bring back glass that another island already draws.
+            return false;
+        }
+        let dock = Dock::of(self.effective_role(), self.slot_state(), &self.peers);
+        let shown = dock.is_none_or(|dock| dock.leads);
+        let mut moving = self.presence.retarget(f64::from(shown), animate);
+        if let Some(dock) = dock {
+            moving |= self.width.retarget(dock.width(), animate);
+        }
+        moving
     }
 
     fn placement_config(&self) -> PlacementConfig {
         PlacementConfig {
             surface_top: SURFACE_TOP,
-            under_minimized_top: reko_lib::island_peer::UNDER_MINIMIZED_TOP,
+            under_minimized_top: UNDER_MINIMIZED_TOP,
             island_gap: ISLAND_GAP,
             circle_radius: CIRCLE_RADIUS,
             max_half_span: self.max_half_span,
@@ -835,7 +880,7 @@ impl<T> Motion<T> {
             radius: r,
             top_y,
             pop_scale,
-            open,
+            open: open * self.presence.value.clamp(0.0, 1.0),
         }
     }
 
@@ -1408,7 +1453,7 @@ impl<T> Motion<T> {
 
         self.width.goal = CIRCLE_SIZE;
         self.height.goal = CIRCLE_SIZE;
-        self.top_y.goal = SURFACE_TOP;
+        self.top_y.goal = self.resting_top();
         self.expand.goal = 0.0;
         self.minimize.goal = 0.0;
         self.stack_chrome.goal = 0.0;
@@ -1488,9 +1533,10 @@ impl<T> Motion<T> {
         if was_hidden {
             self.width.snap(CIRCLE_SIZE);
             self.height.snap(CIRCLE_SIZE);
-            self.top_y.snap(SURFACE_TOP);
+            self.top_y.snap(self.resting_top());
             self.expand.snap(0.0);
             self.minimize.snap(0.0);
+            self.presence.snap(1.0);
             self.play_blend.snap(1.0);
             self.in_place_morph = false;
             self.silk = SilkMotion::default();
@@ -1589,7 +1635,7 @@ impl<T> Motion<T> {
                 self.expand.goal = 0.0;
                 self.minimize.goal = 0.0;
                 self.height.goal = CIRCLE_SIZE;
-                self.top_y.goal = SURFACE_TOP;
+                self.top_y.goal = self.resting_top();
                 self.width.goal = if animate && self.pill_hold > 0.0 {
                     CIRCLE_SIZE
                 } else {
@@ -1602,9 +1648,11 @@ impl<T> Motion<T> {
                 self.minimize.goal = 0.0;
                 self.width.goal = exp_w;
                 self.height.goal = exp_h;
-                self.top_y.goal = SURFACE_TOP;
+                self.top_y.goal = self.resting_top();
             }
         }
+
+        let _ = self.join_dock(animate);
 
         if !animate {
             self.lift.snap_to_rest();
@@ -1617,7 +1665,7 @@ impl<T> Motion<T> {
                 Stage::Minimized => {
                     self.expand.snap(0.0);
                     self.minimize.snap(1.0);
-                    self.width.snap(MINIMIZED_WIDTH);
+                    self.width.snap(self.width.goal);
                     self.height.snap(MINIMIZED_HEIGHT);
                     self.top_y.snap(MINIMIZED_TOP_Y);
                 }
@@ -1626,14 +1674,14 @@ impl<T> Motion<T> {
                     self.minimize.snap(0.0);
                     self.width.snap(pill_w);
                     self.height.snap(CIRCLE_SIZE);
-                    self.top_y.snap(SURFACE_TOP);
+                    self.top_y.snap(self.resting_top());
                 }
                 Stage::Expanded => {
                     self.expand.snap(1.0);
                     self.minimize.snap(0.0);
                     self.width.snap(exp_w);
                     self.height.snap(exp_h);
-                    self.top_y.snap(SURFACE_TOP);
+                    self.top_y.snap(self.resting_top());
                 }
             }
             self.icon_pop.snap(0.0);
@@ -1789,6 +1837,11 @@ impl<T> Motion<T> {
             | press_moving
             | self.expand.advance_critical(dt_clamped, expand_omega)
             | self.minimize.advance_critical(dt_clamped, min_omega)
+            // Fades only once it is tucked in, and is back at once when the lip opens.
+            | self.presence.advance_critical(
+                dt_clamped,
+                if self.presence.goal < 0.5 { 18.0 } else { 50.0 },
+            )
             | self.play_blend.advance_critical(dt_clamped, 34.0)
             | self.icon_pop.advance_critical(dt_clamped, 50.0)
             | self.stack_chrome.advance_critical(dt_clamped, 26.0)
@@ -2520,6 +2573,75 @@ mod tests {
         assert!((motion.pose().width - 620.0).abs() < 0.05);
         assert!(!motion.update_layout(short_layout, false));
         assert!((motion.pose().width - 380.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sits_below_the_lip_of_a_rolled_up_reisland() {
+        let reisland = |minimized| {
+            [PeerSlot {
+                role: IslandRole::Reisland,
+                state: IslandSlotState { visible: true, shown_at_us: 1, target_width: 108.0, minimized },
+            }]
+        };
+        let layout = TargetLayout { pill_width: 220.0, expanded_size: (440.0, 170.0), stacked: false };
+        let mut motion = Motion::<u32>::default();
+        motion.show(1, Stage::Compact, layout, 1_000, false, |a, b| a == b);
+        assert!(motion.set_peers(&reisland(true), true));
+        settle_without_wave(&mut motion);
+        assert!((motion.pose().top_y - UNDER_MINIMIZED_TOP).abs() < 0.05);
+        motion.show(1, Stage::Expanded, layout, 1_100, true, |a, b| a == b);
+        settle_without_wave(&mut motion);
+        assert!((motion.pose().top_y - UNDER_MINIMIZED_TOP).abs() < 0.05);
+        assert!(!motion.bridges_top(), "the lip keeps its own hover");
+
+        assert!(motion.set_peers(&reisland(false), true));
+        settle_without_wave(&mut motion);
+        assert!((motion.pose().top_y - SURFACE_TOP).abs() < 0.05);
+        assert!(motion.bridges_top());
+    }
+
+    #[test]
+    fn minimized_beside_a_rolled_up_reisland_merges_into_its_lip() {
+        let reisland = |minimized| {
+            [PeerSlot {
+                role: IslandRole::Reisland,
+                state: IslandSlotState { visible: true, shown_at_us: 1, target_width: 108.0, minimized },
+            }]
+        };
+        let layout = TargetLayout { pill_width: 220.0, expanded_size: (440.0, 170.0), stacked: false };
+        let mut motion = Motion::<u32>::default();
+        motion.set_peers(&reisland(true), false);
+        motion.show(1, Stage::Compact, layout, 1_000, false, |a, b| a == b);
+        assert_eq!(motion.pose().open, 1.0, "a pill below the lip stays visible");
+
+        // Tucks in while still visible, then leaves the lip to ReIsland.
+        motion.show(1, Stage::Minimized, layout, 1_100, true, |a, b| a == b);
+        for _ in 0..10 {
+            motion.advance(0.01, true);
+        }
+        assert!(motion.pose().open > 0.34, "still opaque on its way up");
+        settle_without_wave(&mut motion);
+        assert!(motion.pose().open <= 0.002);
+        assert!((motion.pose().width - (MINIMIZED_WIDTH + 36.0)).abs() < 0.05);
+        assert!(motion.slot_state().is_docked_top());
+
+        // Alone in the lip again, it draws it itself.
+        assert!(motion.set_peers(&[], true));
+        settle_without_wave(&mut motion);
+        assert_eq!(motion.pose().open, 1.0);
+        assert!((motion.pose().width - MINIMIZED_WIDTH).abs() < 0.05);
+
+        // Closing out of a shared lip never flashes its glass.
+        motion.set_peers(&reisland(true), false);
+        motion.show(1, Stage::Minimized, layout, 1_200, false, |a, b| a == b);
+        assert!(motion.pose().open <= 0.002);
+        motion.close(true);
+        for _ in 0..200 {
+            assert!(motion.pose().open <= 0.002);
+            motion.advance(0.01, true);
+        }
+        motion.show(2, Stage::Compact, layout, 1_300, false, |a, b| a == b);
+        assert_eq!(motion.pose().open, 1.0);
     }
 
     #[test]

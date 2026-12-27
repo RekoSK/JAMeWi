@@ -19,7 +19,7 @@ use gtk::{gdk, glib};
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use reko_lib::appearance::{lerp_rgb, AppearanceConfig, Palette, Rgb};
-use reko_lib::island_peer::{IslandSlotState, PeerSlot};
+use reko_lib::island_peer::{dock_opened, IslandSlotState, PeerSlot};
 use reko_lib::lens::{self, Glass};
 use reko_lib::silk_progress::SilkBar;
 use reko_lib::wayland_blur::{Blur, RegionScratch};
@@ -28,8 +28,11 @@ use crate::captions::{Cue, Row, Timeline, LINE_LEAD_US};
 use crate::motion::{
     color, lerp, press_scale, rounded_rect, shell_rim, smoothstep, ControlId, CounterRoll, Face, IconPose, Material,
     Motion, TargetLayout, EXPANDED_HEIGHT, EXPANDED_ICON_PAD, EXPANDED_ICON_SIZE,
-    EXPANDED_LYRICS_HEIGHT, ISLAND_GAP, PILL_ICON_PAD, PILL_ICON_SIZE, SHADOW_STEPS, SURFACE_TOP,
+    EXPANDED_LYRICS_HEIGHT, ISLAND_GAP, PILL_ICON_PAD, PILL_ICON_SIZE, SHADOW_STEPS,
+    UNDER_MINIMIZED_TOP,
 };
+#[cfg(test)]
+use crate::motion::SURFACE_TOP;
 use crate::mpris::{format_song_timer, MediaCommand, MediaDesk, NowPlaying, Stage, TrackIcon};
 
 mod karaoke;
@@ -83,6 +86,8 @@ pub enum Input {
     Hover(bool),
     ToggleExpand,
     Minimize,
+    /// Another island opened the lip at the top edge that they share.
+    Unroll,
     SelectPrevTrack,
     SelectNextTrack,
     Command(MediaCommand),
@@ -503,8 +508,12 @@ impl Island {
 
     pub fn set_peers(self: &Rc<Self>, peers: &[PeerSlot]) {
         let animate = self.flags.get().animate;
+        let opened = dock_opened(self.motion.borrow().peers(), peers);
         let moving = self.motion.borrow_mut().set_peers(peers, animate);
         self.sync_surface_and_redraw(moving);
+        if opened {
+            (self.input)(Input::Unroll);
+        }
     }
 
     fn notify_slot_if_changed(&self) {
@@ -563,7 +572,7 @@ impl Island {
         let user_scale = self.flags.get().ui_scale;
         let fit_w = f64::from(mon_w - 16) / (BASE_PANEL_WIDTH + SHADOW_GUTTER * 2.0);
         let fit_h =
-            f64::from(mon_h - 24) / (MAX_SURFACE_CARD_HEIGHT + SHADOW_GUTTER * 2.0 + SURFACE_TOP);
+            f64::from(mon_h - 24) / (MAX_SURFACE_CARD_HEIGHT + SHADOW_GUTTER * 2.0 + UNDER_MINIMIZED_TOP);
         let eff_scale = user_scale.min(fit_w).min(fit_h).max(0.5);
         let max_logical_w =
             ((f64::from(mon_w - 16) / eff_scale) - SHADOW_GUTTER * 2.0).max(MIN_PANEL_WIDTH);
@@ -581,7 +590,7 @@ impl Island {
             .set_max_half_span(dual_logical_w * 0.5, false);
 
         let surface_w = ((dual_logical_w + SHADOW_GUTTER * 2.0) * eff_scale).ceil() as i32;
-        let surface_h = ((MAX_SURFACE_CARD_HEIGHT + SHADOW_GUTTER * 2.0 + SURFACE_TOP) * eff_scale)
+        let surface_h = ((MAX_SURFACE_CARD_HEIGHT + SHADOW_GUTTER * 2.0 + UNDER_MINIMIZED_TOP) * eff_scale)
             .ceil() as i32;
         self.canvas.set_size_request(surface_w, surface_h);
     }
@@ -678,7 +687,7 @@ impl Island {
             motion.snap_lyric_scroll(live_row, 0.25);
             let (open_goal, bridge_top, pose) = (
                 motion.is_open_goal(),
-                motion.stage_goal() == Some(Stage::Expanded),
+                motion.bridges_top(),
                 motion.pose(),
             );
             drop(motion);
@@ -1016,7 +1025,7 @@ impl Island {
             (
                 motion.is_hidden_at_rest(),
                 motion.is_open_goal(),
-                motion.stage_goal() == Some(Stage::Expanded),
+                motion.bridges_top(),
                 motion.pose(),
             )
         };
@@ -1113,7 +1122,7 @@ impl Island {
                     (
                         motion.is_hidden_at_rest(),
                         motion.is_open_goal(),
-                        motion.stage_goal() == Some(Stage::Expanded),
+                        motion.bridges_top(),
                         motion.pose(),
                     )
                 };
@@ -1168,7 +1177,7 @@ impl Island {
         if pose.open < 0.20 {
             return false;
         }
-        let bridge_top = motion.stage_goal() == Some(Stage::Expanded);
+        let bridge_top = motion.bridges_top();
         let (lx, ly) = self.shell_local_coords(pos, pose.x_offset, pose.width, pose.top_y);
         let min_ly = if bridge_top && pose.top_y > 0.0 {
             -pose.top_y - 1.0
