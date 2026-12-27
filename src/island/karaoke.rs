@@ -17,7 +17,7 @@ use super::{
     color, lerp, lerp_rgb, make_layout, paint_surface, raster_device_scale, rounded_rect,
     smoothstep, with_measure_context, Palette, Rect, Rgb, PRESSED,
 };
-use crate::captions::{Cue, Row, Timeline};
+use crate::captions::{Cue, Row, Timeline, LINE_LEAD_US};
 use crate::motion::press_scale;
 
 pub(super) const REEL_HEIGHT: f64 = 100.0;
@@ -274,6 +274,12 @@ fn seconds(us: u64) -> f64 {
     us as f64 / 1e6
 }
 
+/// When a line begins to light up. One without word timing is lit as a whole by the time it
+/// takes the middle, so it arrives that way.
+fn lit_from(cue: &Cue) -> u64 {
+    if cue.spans.is_empty() { cue.start_us.saturating_sub(LINE_LEAD_US) } else { cue.start_us }
+}
+
 /// Unit step response of the spring that lifts a letter.
 fn rise(t: f64) -> f64 {
     const OMEGA: f64 = 13.0;
@@ -368,9 +374,8 @@ impl Line {
             let of_span = |byte: usize| cue.spans.partition_point(|s| s.bytes.start <= byte).saturating_sub(1);
             let covered = |i: usize| cue.spans[of_span(clusters[i].byte)].bytes.contains(&clusters[i].byte);
             let syllables: Vec<Syllable> = if cue.spans.is_empty() {
-                // Without word timing the voice runs through the line as it starts.
-                let (from, end) = (seconds(cue.start_us), seconds(cue.end_us));
-                vec![Syllable { from, to: end.min(from + 0.40), r0: 0.0, r1: distance }]
+                let at = seconds(lit_from(cue));
+                vec![Syllable { from: at, to: at, r0: 0.0, r1: distance }]
             } else {
                 let mut ranges = vec![(f64::MAX, 0.0f64); cue.spans.len()];
                 for &i in order.iter().filter(|&&i| covered(i)) {
@@ -440,6 +445,11 @@ impl Line {
             if let Some(last) = syllables.last() {
                 until = until.max(last.to);
             }
+            if cue.spans.is_empty() {
+                // Without word timing the whole line is sung at once, and no letter moves.
+                from = seconds(lit_from(cue));
+                until = from;
+            }
             Self {
                 cue: cue.clone(),
                 setting,
@@ -490,10 +500,10 @@ impl Line {
     }
 
     fn phase(&self, pos: f64) -> Phase {
-        if pos <= self.from {
-            Phase::Ahead
-        } else if pos >= self.until {
+        if pos >= self.until {
             Phase::Sung
+        } else if pos <= self.from {
+            Phase::Ahead
         } else {
             Phase::Singing
         }
@@ -916,7 +926,7 @@ impl Painter {
             palette: *view.palette,
             playing: view.playing,
             begun: match view.timeline.rows().get(view.playing) {
-                Some(Row::Cue(cue)) => view.timeline.get(*cue).is_some_and(|c| view.pos_us >= c.start_us),
+                Some(Row::Cue(cue)) => view.timeline.get(*cue).is_some_and(|c| view.pos_us >= lit_from(c)),
                 _ => true,
             },
             size: (w, h),
@@ -1383,9 +1393,12 @@ fn band(style: &Style, scale: f64, h: usize) -> (usize, usize) {
 pub(super) fn busy(timeline: &Timeline, pos_us: u64, playing: usize) -> bool {
     match timeline.rows().get(playing) {
         Some(Row::Cue(cue)) => timeline.get(*cue).is_some_and(|cue| {
-            let from = cue.spans.first().map_or(cue.start_us, |s| s.start_us);
-            let to = cue.spans.last().map_or(cue.start_us + 400_000, |s| s.end_us);
-            pos_us + 60_000 >= from && pos_us <= to + 700_000
+            let (Some(first), Some(last)) = (cue.spans.first(), cue.spans.last()) else {
+                // Just long enough to paint the line once it is lit.
+                let at = lit_from(cue);
+                return pos_us + 60_000 >= at && pos_us <= at + 100_000;
+            };
+            pos_us + 60_000 >= first.start_us && pos_us <= last.end_us + 700_000
         }),
         Some(Row::Pause { .. }) => true,
         None => false,
@@ -1717,6 +1730,24 @@ mod tests {
     }
 
     #[test]
+    fn a_line_without_word_timing_lights_up_at_once() {
+        let palette = palette();
+        let song = song(vec![unsung(1000, 5000, "Steady line"), unsung(5000, 9000, "Another one")]);
+        let lit = 1000 - LINE_LEAD_US / 1000;
+        for picture in [reel, pill] {
+            let [before, ahead, first, later] =
+                [0, lit - 1, lit, 4000].map(|ms| picture(&at(&song, &palette, ms)));
+            assert!(before == ahead && ahead != first);
+            assert!(first == later, "it is complete in its first frame");
+        }
+        assert!(busy(&song, lit * 1000, 0) && !busy(&song, 1_000_000, 0));
+
+        // The next line looks the same on its way to the middle as it does once it starts.
+        let arriving = |ms| reel(&View { playing: 1, scroll: 0.6, trail: 0.6, ..at(&song, &palette, ms) });
+        assert!(arriving(4800) == arriving(5200));
+    }
+
+    #[test]
     fn neighbours_rest_out_of_focus_until_the_reader_looks_at_them() {
         let palette = palette();
         let song = song(vec![
@@ -1759,7 +1790,7 @@ mod tests {
         let song = song(vec![unsung(1000, 9000, "A line held for long")]);
         clear_cache();
         let mut kept = ImageSurface::create(Format::ARgb32, W, 112).unwrap();
-        for ms in [5000, 850, 8000, 800] {
+        for ms in [5000, 700, 8000, 650] {
             assert!(!busy(&song, ms * 1000, 0));
             reel_on(&kept, &at(&song, &palette, ms), None);
             let kept = kept.data().unwrap().to_vec();
